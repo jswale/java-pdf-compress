@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.io.RandomAccessReadMemoryMappedFile;
+import io.jswale.utils.pdf.compress.content.PageContent;
 import io.jswale.utils.pdf.compress.content.PageContentMerger;
 import io.jswale.utils.pdf.compress.font.FontSubstitutor;
 import io.jswale.utils.pdf.compress.font.FontTableStripper;
@@ -11,6 +12,8 @@ import io.jswale.utils.pdf.compress.image.ImageDpiAnalyzer;
 import io.jswale.utils.pdf.compress.image.ImagesCompressor;
 import io.jswale.utils.pdf.compress.resource.StreamDeduplicator;
 import io.jswale.utils.pdf.compress.resource.UnusedResourceCleaner;
+import org.apache.pdfbox.cos.COSBase;
+import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdfwriter.compress.CompressParameters;
 import org.apache.pdfbox.pdmodel.PDDocumentInformation;
@@ -18,12 +21,20 @@ import org.apache.pdfbox.pdmodel.PDDocumentInformation;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 
 /**
@@ -143,19 +154,29 @@ public class PdfCompressor {
 
             return summary;
         } catch (final PdfCompressionException e) {
-            deleteQuietly(output);
             throw e;
-        } catch (final Exception e) {
-            deleteQuietly(output);
-            log.error("Error compressing pdf: {}", e.getMessage(), e);
+        } catch (final Exception | StackOverflowError e) {
+            // A stack overflow comes from a hostile or broken file, not from the JVM: report it as such.
+            log.error("Error compressing pdf: {}", e.toString(), e);
             throw new PdfCompressionException(e);
+        } finally {
+            // Gone once moved to the target; otherwise never left behind, even on an OutOfMemoryError.
+            deleteQuietly(output);
         }
     }
 
-    private PipelineStats compressPdfBox(final File input, final File output) throws IOException {
+    private PipelineStats compressPdfBox(final File input, final File output) throws IOException, PdfCompressionException {
         try (final var raFile = new RandomAccessReadMemoryMappedFile(input);
              final var sourceDoc = Loader.loadPDF(raFile)) {
-            sourceDoc.setAllSecurityToBeRemoved(true);
+            // Saving would drop the encryption, and rewriting the file breaks every signature.
+            if (sourceDoc.isEncrypted()) {
+                throw new PdfCompressionException("Encrypted PDF: compressing it would remove its protection");
+            }
+            if (!sourceDoc.getSignatureDictionaries().isEmpty()) {
+                throw new PdfCompressionException("Signed PDF: compressing it would invalidate its signature");
+            }
+            // PDF/A (and so Factur-X / ZUGFeRD) declares an output intent, and requires every font to be embedded.
+            final var pdfA = sourceDoc.getDocumentCatalog().getCOSObject().getItem(COSName.OUTPUT_INTENTS) != null;
 
             final var pageCount = sourceDoc.getNumberOfPages();
 
@@ -163,10 +184,12 @@ public class PdfCompressor {
             // Eliminates per-page TrueType subsets — the main source of file bloat.
             var substitutedFonts = 0;
             if (compressFonts) {
-                final var fontSubstitutor = new FontSubstitutor();
-                fontSubstitutor.substitute(sourceDoc);
-                substitutedFonts = fontSubstitutor.getSubstitutedFonts();
-                log.debug("Font substitution: {} fonts replaced", substitutedFonts);
+                if (!pdfA) {
+                    final var fontSubstitutor = new FontSubstitutor();
+                    fontSubstitutor.substitute(sourceDoc);
+                    substitutedFonts = fontSubstitutor.getSubstitutedFonts();
+                    log.debug("Font substitution: {} fonts replaced", substitutedFonts);
+                }
 
                 final var fontTableStripper = new FontTableStripper();
                 final var strippedFonts = fontTableStripper.strip(sourceDoc);
@@ -177,14 +200,14 @@ public class PdfCompressor {
             // Step 2: Remove annotations (comments, highlights, form fields) from each page.
             if (removeAnnotations) {
                 for (final var page : sourceDoc.getPages()) {
-                    page.setAnnotations(java.util.List.of());
+                    page.setAnnotations(List.of());
                 }
                 log.atDebug().log(() -> "Annotations removed");
             }
 
             // Step 3: Pre-deduplication — redirect pages to shared COSStream objects.
             // This lets ImagesCompressor skip re-decoding/re-compressing the same image N times
-            // via its image cache.
+            // via its image cache, and the DPI analysis key its results by the shared stream.
             // Runs whatever compressImages says: it also shares the embedded font files.
             final var deduplicator = new StreamDeduplicator();
             for (final var page : sourceDoc.getPages()) {
@@ -194,21 +217,60 @@ public class PdfCompressor {
             log.debug("Stream deduplication: {} duplicates removed ({} saved)",
                 deduplicatedStreams, displaySize(deduplicator.getSavedBytes()));
 
+            // Steps 4 and 5: remove the resources no content uses, and merge each page's content streams
+            // (see PageContentMerger). The DPI analysis of step 6 follows the same content: it is read and
+            // parsed once per page, and before the images, so that unused images are not recompressed.
+            // The document is saved in place, not rebuilt: rebuilding dropped every catalog entry
+            // (embedded files such as the Factur-X XML, PDF/A output intents, structure tree, outlines)
+            // and the page attributes inherited from the page tree.
+            // The per-page duplicates redirected by StreamDeduplicator are unreachable, so not written.
+            final var reader = new PageContent();
+            final var cleaner = new UnusedResourceCleaner(reader);
+            final var contentMerger = new PageContentMerger(sourceDoc);
+            final var dpiAnalyzer = new ImageDpiAnalyzer(reader);
+            // Template pages: a content already read with the same resources teaches nothing new.
+            final Map<COSBase, Set<COSDictionary>> readWith = new IdentityHashMap<>();
+            final Map<COSBase, COSBase> replacedBy = new IdentityHashMap<>();
+            for (final var page : sourceDoc.getPages()) {
+                final var contents = page.getCOSObject().getDictionaryObject(COSName.CONTENTS);
+                final var resources = page.getResources() == null ? null : page.getResources().getCOSObject();
+                if (contents != null && !readWith.computeIfAbsent(contents, k -> Collections.newSetFromMap(new IdentityHashMap<>())).add(resources)) {
+                    page.getCOSObject().setItem(COSName.CONTENTS, replacedBy.get(contents));
+                    continue;
+                }
+                try {
+                    final var content = reader.read(page);
+                    final List<Object> tokens = content == null ? List.of() : PageContent.parse(content);
+                    cleaner.collect(page, tokens);
+                    if (compressImages) {
+                        dpiAnalyzer.analyze(page, tokens);
+                    }
+                    if (content != null) {
+                        contentMerger.merge(page, content, tokens);
+                    }
+                } catch (final IOException e) {
+                    log.debug("Page content not readable, page kept as is: {}", e.getMessage());
+                    cleaner.keepAll(page);
+                    if (compressImages) {
+                        dpiAnalyzer.neverDownscale(page);
+                    }
+                }
+                if (contents != null) {
+                    replacedBy.put(contents, page.getCOSObject().getDictionaryObject(COSName.CONTENTS));
+                }
+            }
+            cleaner.removeUnused();
+            log.atDebug().log(() -> "Unused resource cleanup: " + cleaner.getRemovedTotal() + " resources removed");
+            log.atDebug().log(() -> "Content merge: " + pageCount + " pages, " + contentMerger.getUniqueStreams() + " unique content streams");
+
             var imageCount = 0;
             var imageSizeOriginal = 0L;
             var imageSizeCompressed = 0L;
             if (compressImages) {
-                // Step 3b: Analyse effective DPI per image stream from the content stream CTM.
-                // After pre-deduplication, pages share the same COSStream objects, so the
-                // analyser keys match what ImagesCompressor will see.
-                final var dpiAnalyzer = new ImageDpiAnalyzer();
-                for (final var page : sourceDoc.getPages()) {
-                    dpiAnalyzer.analyzePage(page);
-                }
                 final var imageDpiMap = dpiAnalyzer.getMinEffectiveDpiMap();
                 log.debug("Image DPI analysis: {} unique image streams analysed", imageDpiMap.size());
 
-                // Step 3c: Recompress images as JPEG with quality/DPI/greyscale settings.
+                // Step 6: Recompress images as JPEG with quality/DPI/greyscale settings.
                 // ImagesCompressor caches by stream identity, so deduplicated images are only recompressed once.
                 final var imagesCompressor = new ImagesCompressor();
                 for (final var page : sourceDoc.getPages()) {
@@ -225,20 +287,6 @@ public class PdfCompressor {
                     displaySize(imageSizeOriginal),
                     displaySize(imageSizeCompressed));
             }
-
-            // Step 4: Remove resources declared in the page dict but never referenced
-            // in the content stream (fonts, XObjects, ExtGState, etc.).
-            final var cleaner = new UnusedResourceCleaner();
-            cleaner.cleanPages(sourceDoc.getPages());
-            log.atDebug().log(() -> "Unused resource cleanup: " + cleaner.getRemovedTotal() + " resources removed");
-
-            // Step 5: Merge each page's content streams (see PageContentMerger). The document is saved in place, not rebuilt: rebuilding
-            // dropped every catalog entry (embedded files such as the Factur-X XML, PDF/A output intents,
-            // structure tree, outlines) and the page attributes inherited from the page tree.
-            // The per-page duplicates redirected by StreamDeduplicator are unreachable, so not written.
-            final var contentMerger = new PageContentMerger();
-            contentMerger.merge(sourceDoc);
-            log.atDebug().log(() -> "Content merge: " + pageCount + " pages, " + contentMerger.getUniqueStreams() + " unique content streams");
 
             final var catalog = sourceDoc.getDocumentCatalog();
             if (removeAnnotations) {
@@ -262,11 +310,21 @@ public class PdfCompressor {
         }
     }
 
+    /**
+     * Next to the target, so that the final move is atomic and never a copy across file systems
+     * (a crash during such a copy would leave the source half written), and created like any new file
+     * there rather than private to the owner, as {@link Files#createTempFile} would make it.
+     */
     private File createTempFile() throws PdfCompressionException {
+        final var directory = target().getAbsoluteFile().toPath().getParent();
         try {
-            return Files.createTempFile("compress-pass", ".pdf").toFile();
+            final var temp = Files.createFile(directory.resolve("." + target().getName() + "." + UUID.randomUUID() + ".tmp"));
+            if (Files.exists(target().toPath()) && Files.getFileStore(temp).supportsFileAttributeView(PosixFileAttributeView.class)) {
+                Files.setPosixFilePermissions(temp, Files.getPosixFilePermissions(target().toPath()));
+            }
+            return temp.toFile();
         } catch (final IOException e) {
-            throw new PdfCompressionException("Failed to create temp file", e);
+            throw new PdfCompressionException("Failed to create temp file in " + directory, e);
         }
     }
 
@@ -281,15 +339,22 @@ public class PdfCompressor {
         }
 
         if (!compressed) {
-            deleteQuietly(tempFile);
             log.atDebug().log(() -> " -> Compression has generated a larger file. Original file kept.");
             if (!silent) {
                 throw new PdfCompressionException("Compression has generated a larger file.");
             }
+            if (destination != null && !isSameFile(source, destination)) {
+                // The caller reads the destination: it gets the source, not what an earlier run left there.
+                try {
+                    Files.copy(source.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                } catch (final IOException e) {
+                    throw new PdfCompressionException("Error copying source to destination", e);
+                }
+            }
         } else {
             try {
                 // Never delete the target first: without a destination it is the source file.
-                Files.move(tempFile.toPath(), target().toPath(), StandardCopyOption.REPLACE_EXISTING);
+                moveAtomically(tempFile.toPath(), target().toPath());
             } catch (final IOException e) {
                 throw new PdfCompressionException("Error moving file to destination", e);
             }
@@ -304,6 +369,22 @@ public class PdfCompressor {
             summary.forEach((key, value) -> text.append(System.lineSeparator())
                     .append(String.format("  %-" + width + "s  %s", key, value)));
             log.info(text.toString());
+        }
+    }
+
+    private static void moveAtomically(final Path from, final Path to) throws IOException {
+        try {
+            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (final AtomicMoveNotSupportedException e) {
+            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static boolean isSameFile(final File a, final File b) {
+        try {
+            return b.exists() && Files.isSameFile(a.toPath(), b.toPath());
+        } catch (final IOException e) {
+            return false;
         }
     }
 

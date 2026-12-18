@@ -1,6 +1,8 @@
 package io.jswale.utils.pdf.compress.font;
 
+import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSDictionary;
+import org.apache.pdfbox.cos.COSInteger;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -239,6 +241,46 @@ class FontSubstitutorTest {
             final var font = getFontFromPage(page, "F1");
             assertThat(font.getNameAsString(COSName.BASE_FONT)).isEqualTo("Helvetica");
             assertThat(font.getCOSName(COSName.ENCODING)).isEqualTo(COSName.MAC_ROMAN_ENCODING);
+        }
+    }
+
+    @Test
+    @DisplayName("Glyph widths of the original font are kept, so the text keeps its layout")
+    void widthsAreKept() throws Exception {
+        try (final var doc = docWithFont("Calibri")) {
+            final var original = getFontFromPage(doc.getPage(0), "F1");
+            final var widths = new COSArray();
+            widths.add(COSInteger.get(226));
+            widths.add(COSInteger.get(507));
+            original.setInt(COSName.FIRST_CHAR, 32);
+            original.setInt(COSName.LAST_CHAR, 33);
+            original.setItem(COSName.WIDTHS, widths);
+
+            new FontSubstitutor().substitute(doc);
+
+            final var font = getFontFromPage(doc.getPage(0), "F1");
+            assertThat(font.getNameAsString(COSName.BASE_FONT)).isEqualTo("Helvetica");
+            assertThat(font.getInt(COSName.FIRST_CHAR)).isEqualTo(32);
+            assertThat(font.getInt(COSName.LAST_CHAR)).isEqualTo(33);
+            assertThat(font.getDictionaryObject(COSName.WIDTHS)).isSameAs(widths);
+        }
+    }
+
+    @Test
+    @DisplayName("A font shared by two pages gets one replacement; two fonts get two")
+    void oneReplacementPerOriginalFont() throws Exception {
+        try (final var doc = docWithFont("ArialMT")) {
+            final var second = new PDPage();
+            doc.addPage(second);
+            second.setResources(doc.getPage(0).getResources());
+            final var third = new PDPage();
+            doc.addPage(third);
+            addFontToPage(third, "F1", "ArialMT");
+
+            new FontSubstitutor().substitute(doc);
+
+            assertThat(getFontFromPage(second, "F1")).isSameAs(getFontFromPage(doc.getPage(0), "F1"));
+            assertThat(getFontFromPage(third, "F1")).isNotSameAs(getFontFromPage(doc.getPage(0), "F1"));
         }
     }
 }

@@ -5,13 +5,19 @@ import org.junit.jupiter.api.Test;
 
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.cos.COSArray;
+import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.pdfwriter.compress.CompressParameters;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentNameDictionary;
 import org.apache.pdfbox.pdmodel.PDEmbeddedFilesNameTreeNode;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDResources;
 import org.apache.pdfbox.pdmodel.common.PDMetadata;
+import org.apache.pdfbox.pdmodel.encryption.AccessPermission;
+import org.apache.pdfbox.pdmodel.encryption.StandardProtectionPolicy;
+import org.apache.pdfbox.pdmodel.interactive.digitalsignature.PDSignature;
+import org.apache.pdfbox.pdmodel.interactive.form.PDSignatureField;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.common.PDStream;
 import org.apache.pdfbox.pdmodel.common.filespecification.PDComplexFileSpecification;
@@ -219,6 +225,10 @@ class PdfCompressorTest {
 
     /** A page drawing a 600x600 noisy image: large enough for compression to always win. */
     private static File compressibleDocument(final Consumer<PDDocument> customizer) throws Exception {
+        return compressibleDocument(customizer, CompressParameters.DEFAULT_COMPRESSION);
+    }
+
+    private static File compressibleDocument(final Consumer<PDDocument> customizer, final CompressParameters compression) throws Exception {
         final var file = tempOutputPdf();
         try (final var doc = new PDDocument()) {
             final var page = new PDPage();
@@ -234,7 +244,7 @@ class PdfCompressorTest {
             page.getResources().put(COSName.getPDFName("Im0"), LosslessFactory.createFromImage(doc, image));
             addContent(doc, page, "q 300 0 0 300 0 0 cm /Im0 Do Q");
             customizer.accept(doc);
-            doc.save(file);
+            doc.save(file, compression);
         }
         return file;
     }
@@ -427,5 +437,205 @@ class PdfCompressorTest {
         assertThat(new PdfCompressionException("msg")).hasMessage("msg").hasNoCause();
         assertThat(new PdfCompressionException("msg", cause)).hasMessage("msg").hasCause(cause);
         assertThat(new PdfCompressionException(cause)).hasCause(cause);
+    }
+
+    /** Temporary files the compressor left next to {@code target}. */
+    private static List<java.nio.file.Path> leftovers(final File target) throws Exception {
+        try (final var files = java.nio.file.Files.list(target.getAbsoluteFile().getParentFile().toPath())) {
+            return files.filter(p -> p.getFileName().toString().startsWith("." + target.getName() + ".")).toList();
+        }
+    }
+
+    @Test
+    @DisplayName("An encrypted PDF is refused: saving would drop its protection")
+    void encryptedRefused() throws Exception {
+        final var source = compressibleDocument(doc -> {
+            final var permissions = new AccessPermission();
+            permissions.setCanPrint(false);
+            try {
+                doc.protect(new StandardProtectionPolicy("owner-secret", "", permissions));
+            } catch (final java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        final var output = tempOutputPdf();
+
+        assertThatThrownBy(() -> new PdfCompressor(source).destination(output).silent(true).compress())
+                .isInstanceOf(PdfCompressionException.class).hasMessageContaining("Encrypted");
+        assertThat(leftovers(output)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("A signed PDF is refused: rewriting it would invalidate the signature")
+    void signedRefused() throws Exception {
+        final var source = compressibleDocument(doc -> {
+            final var form = new PDAcroForm(doc);
+            doc.getDocumentCatalog().setAcroForm(form);
+            final var field = new PDSignatureField(form);
+            try {
+                field.setValue(new PDSignature());
+            } catch (final java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+            form.getFields().add(field);
+        });
+
+        assertThatThrownBy(() -> new PdfCompressor(source).destination(tempOutputPdf()).compress())
+                .isInstanceOf(PdfCompressionException.class).hasMessageContaining("Signed");
+    }
+
+    @Test
+    @DisplayName("PDF/A: embedded fonts are not replaced by standard ones (PDF/A requires them embedded)")
+    void pdfAKeepsEmbeddedFonts() throws Exception {
+        final var source = compressibleDocument(doc -> {
+            final var font = new COSDictionary();
+            font.setItem(COSName.TYPE, COSName.FONT);
+            font.setItem(COSName.SUBTYPE, COSName.TRUE_TYPE);
+            font.setItem(COSName.BASE_FONT, COSName.getPDFName("ArialMT"));
+            font.setItem(COSName.ENCODING, COSName.WIN_ANSI_ENCODING);
+            final var fonts = new COSDictionary();
+            fonts.setItem(COSName.getPDFName("F1"), font);
+            doc.getPage(0).getResources().getCOSObject().setItem(COSName.FONT, fonts);
+            doc.getDocumentCatalog().getCOSObject().setItem(COSName.OUTPUT_INTENTS, new COSArray());
+        });
+        final var output = tempOutputPdf();
+
+        final var summary = new PdfCompressor(source).destination(output).compress();
+
+        assertThat(summary.get("font.substituted")).isEqualTo(0);
+    }
+
+    @Test
+    @DisplayName("Silent mode without gain: the destination receives the source, not what was there before")
+    void silentModeCopiesSourceToDestination() throws Exception {
+        final var once = tempOutputPdf();
+        new PdfCompressor(compressibleDocument(unchanged())).destination(once).compress();
+        final var output = tempOutputPdf();
+        java.nio.file.Files.writeString(output.toPath(), "content of another document");
+
+        final var summary = new PdfCompressor(once).destination(output).silent(true).compress();
+
+        assertThat(summary.get("compression.success")).isEqualTo(false);
+        assertThat(output).hasSameBinaryContentAs(once);
+        assertThat(leftovers(output)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Compressing in place keeps the file permissions, and leaves no temporary file")
+    void inPlaceKeepsPermissions() throws Exception {
+        final var source = compressibleDocument(unchanged());
+        org.junit.jupiter.api.Assumptions.assumeTrue(source.toPath().getFileSystem().supportedFileAttributeViews().contains("posix"));
+        final var permissions = java.nio.file.attribute.PosixFilePermissions.fromString("rw-r-----");
+        java.nio.file.Files.setPosixFilePermissions(source.toPath(), permissions);
+
+        final var summary = new PdfCompressor(source).compress();
+
+        assertThat(summary.get("compression.success")).isEqualTo(true);
+        assertThat(java.nio.file.Files.getPosixFilePermissions(source.toPath())).isEqualTo(permissions);
+        assertThat(leftovers(source)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("A page whose content decodes beyond the limit is kept as is, the rest is compressed")
+    void decompressionBombPageKept() throws Exception {
+        final var source = compressibleDocument(doc -> {
+            try {
+                final var stream = doc.getDocument().createCOSStream();
+                try (final var out = stream.createOutputStream(COSName.FLATE_DECODE)) {
+                    final var chunk = new byte[1 << 20];
+                    java.util.Arrays.fill(chunk, (byte) ' ');
+                    for (var i = 0; i <= Limits.MAX_CONTENT_BYTES >> 20; i++) {
+                        out.write(chunk);
+                    }
+                }
+                final var page = new PDPage();
+                page.getCOSObject().setItem(COSName.CONTENTS, stream);
+                doc.addPage(page);
+            } catch (final java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        final var output = tempOutputPdf();
+
+        final var summary = new PdfCompressor(source).destination(output).compress();
+
+        assertThat(summary.get("compression.success")).isEqualTo(true);
+        try (final var doc = Loader.loadPDF(output)) {
+            assertThat(doc.getNumberOfPages()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    @DisplayName("Thousands of nested forms end in a result or a PdfCompressionException, never a StackOverflowError")
+    void deeplyNestedFormsDoNotCrash() throws Exception {
+        final var source = compressibleDocument(doc -> {
+            var parent = doc.getPage(0).getResources().getCOSObject();
+            for (var i = 0; i < 3_000; i++) {
+                final var form = doc.getDocument().createCOSStream();
+                try (final var out = form.createRawOutputStream()) {
+                    out.write("/Fm0 Do".getBytes(StandardCharsets.US_ASCII));
+                } catch (final java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                form.setItem(COSName.TYPE, COSName.XOBJECT);
+                form.setItem(COSName.SUBTYPE, COSName.FORM);
+                final var xobjects = parent.getCOSDictionary(COSName.XOBJECT) != null ? parent.getCOSDictionary(COSName.XOBJECT) : new COSDictionary();
+                xobjects.setItem(COSName.getPDFName("Fm0"), form);
+                parent.setItem(COSName.XOBJECT, xobjects);
+                final var resources = new COSDictionary();
+                form.setItem(COSName.RESOURCES, resources);
+                parent = resources;
+            }
+        }, CompressParameters.NO_COMPRESSION); // PDFBox's own object-stream writer recurses too deep for this fixture
+        final var output = tempOutputPdf();
+
+        try {
+            new PdfCompressor(source).destination(output).compress();
+        } catch (final PdfCompressionException e) {
+            // acceptable: the file is refused, not the JVM thread lost
+        }
+        assertThat(leftovers(output)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Pages sharing one content and one resources dictionary all get the one merged content")
+    void templatePagesShareMergedContent() throws Exception {
+        final var source = compressibleDocument(doc -> {
+            final var first = doc.getPage(0).getCOSObject();
+            for (var i = 0; i < 2; i++) {
+                final var page = new PDPage();
+                page.getCOSObject().setItem(COSName.CONTENTS, first.getItem(COSName.CONTENTS));
+                page.getCOSObject().setItem(COSName.RESOURCES, first.getItem(COSName.RESOURCES));
+                doc.addPage(page);
+            }
+        });
+        final var output = tempOutputPdf();
+
+        new PdfCompressor(source).destination(output).compress();
+
+        try (final var doc = Loader.loadPDF(output)) {
+            final var contents = doc.getPage(0).getCOSObject().getDictionaryObject(COSName.CONTENTS);
+            assertThat(contents).isInstanceOf(org.apache.pdfbox.cos.COSStream.class);
+            for (var i = 1; i < 3; i++) {
+                assertThat(doc.getPage(i).getCOSObject().getDictionaryObject(COSName.CONTENTS)).isSameAs(contents);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("An image no content draws is removed before the images are recompressed")
+    void unusedImageNotRecompressed() throws Exception {
+        final var source = compressibleDocument(doc -> {
+            try {
+                doc.getPage(0).getResources().put(COSName.getPDFName("Im1"),
+                        LosslessFactory.createFromImage(doc, new BufferedImage(300, 300, BufferedImage.TYPE_INT_RGB)));
+            } catch (final java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+
+        final var summary = new PdfCompressor(source).destination(tempOutputPdf()).compress();
+
+        assertThat(summary.get("image.count")).isEqualTo(1);
     }
 }

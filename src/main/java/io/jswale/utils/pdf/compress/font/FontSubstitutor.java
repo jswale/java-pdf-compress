@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
+import io.jswale.utils.pdf.compress.Limits;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.cos.COSStream;
@@ -12,8 +13,8 @@ import org.apache.pdfbox.pdmodel.PDResources;
 import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
 
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -129,21 +130,21 @@ public class FontSubstitutor {
     // FontDescriptor /Flags bit 3: the font uses its own glyph set, not the standard Latin one
     private static final int SYMBOLIC_FLAG = 1 << 2;
 
-    // One COSDictionary per standard font name and encoding, shared across all pages
-    private final Map<String, COSDictionary> fontDictCache = new HashMap<>();
+    // Original font → replacement: a font dictionary shared by several pages is replaced by one dictionary
+    private final Map<COSDictionary, COSDictionary> replacements = new IdentityHashMap<>();
 
     private int substitutedFonts = 0;
 
     public void substitute(final PDDocument document) {
         final Set<COSStream> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         for (final var page : document.getPages()) {
-            processResources(page.getResources(), visited);
+            processResources(page.getResources(), visited, 0);
         }
         log.atDebug().log(() -> "Font substitution complete: " + substitutedFonts + " fonts substituted");
     }
 
-    private void processResources(final PDResources resources, final Set<COSStream> visited) {
-        if (resources == null) return;
+    private void processResources(final PDResources resources, final Set<COSStream> visited, final int depth) {
+        if (resources == null || depth > Limits.MAX_DEPTH) return;
 
         substituteInFontDict(resources);
 
@@ -153,7 +154,7 @@ public class FontSubstitutor {
                 final var xobj = resources.getXObject(name);
                 if (xobj instanceof PDFormXObject form && form.getResources() != null
                     && visited.add(form.getCOSObject())) {
-                    processResources(form.getResources(), visited);
+                    processResources(form.getResources(), visited, depth + 1);
                 }
             } catch (Exception e) {
                 log.trace("Error accessing XObject {}: {}", name, e.getMessage());
@@ -176,7 +177,7 @@ public class FontSubstitutor {
             final var standardFont = SUBSTITUTIONS.get(baseName.toLowerCase());
 
             if (standardFont != null && isSubstitutable(font)) {
-                fontDict.setItem(fontKey, getOrCreateFontDict(standardFont, font.getCOSName(COSName.ENCODING)));
+                fontDict.setItem(fontKey, replacement(font, standardFont));
                 substitutedFonts++;
                 log.atTrace().log(() -> "Substituted '" + baseName + "' → '" + standardFont + "'");
             }
@@ -207,15 +208,20 @@ public class FontSubstitutor {
         return descriptor == null || (descriptor.getInt(COSName.FLAGS, 0) & SYMBOLIC_FLAG) == 0;
     }
 
-    private COSDictionary getOrCreateFontDict(final String standardFontName, final COSName encoding) {
-        return fontDictCache.computeIfAbsent(standardFontName + "/" + encoding, key -> {
+    private COSDictionary replacement(final COSDictionary font, final String standardFontName) {
+        return replacements.computeIfAbsent(font, original -> {
             final var dict = new COSDictionary();
             dict.setItem(COSName.TYPE, COSName.FONT);
             dict.setItem(COSName.SUBTYPE, COSName.TYPE1);
             dict.setItem(COSName.BASE_FONT, COSName.getPDFName(standardFontName));
             // Keep the original encoding: the content stream codes were written for it.
             // Without one, the standard font uses its built-in encoding, as the original did.
-            dict.setItem(COSName.ENCODING, encoding);
+            dict.setItem(COSName.ENCODING, original.getCOSName(COSName.ENCODING));
+            // Keep the original glyph widths: readers place each glyph with them, so the text keeps
+            // its layout (Calibri is narrower than Helvetica: without them, columns overflow).
+            for (final var key : List.of(COSName.FIRST_CHAR, COSName.LAST_CHAR, COSName.WIDTHS)) {
+                dict.setItem(key, original.getItem(key));
+            }
             return dict;
         });
     }

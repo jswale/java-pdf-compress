@@ -6,10 +6,17 @@ import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDResources;
+import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.apache.pdfbox.pdmodel.common.PDStream;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -198,6 +205,117 @@ class UnusedResourceCleanerTest {
             new UnusedResourceCleaner().cleanPage(page);
 
             assertThat(colorSpaces.containsKey(COSName.getPDFName("CS0"))).isTrue();
+        }
+    }
+
+    private static final COSName F1 = COSName.getPDFName("F1");
+    private static final COSName F2 = COSName.getPDFName("F2");
+    private static final COSName FM0 = COSName.getPDFName("Fm0");
+
+    /** A page drawing form Fm0, the form showing text in F1; the page declares F1 and an unused F2. */
+    private static PDFormXObject pageWithTextForm(final PDDocument doc) throws Exception {
+        final var page = new PDPage();
+        doc.addPage(page);
+        final var resources = initResources(page);
+        resources.put(F1, new PDType1Font(Standard14Fonts.FontName.HELVETICA));
+        resources.put(F2, new PDType1Font(Standard14Fonts.FontName.COURIER));
+        setContent(doc, page, "q /Fm0 Do Q");
+        final var form = new PDFormXObject(new PDStream(doc, new ByteArrayInputStream(
+                "BT /F1 12 Tf (Hello) Tj ET".getBytes(StandardCharsets.US_ASCII))));
+        form.setBBox(new PDRectangle(0, 0, 100, 100));
+        resources.put(FM0, form);
+        return form;
+    }
+
+    private static COSDictionary pageFonts(final PDDocument doc) {
+        return doc.getPage(0).getResources().getCOSObject().getCOSDictionary(COSName.FONT);
+    }
+
+    @Test
+    @DisplayName("A form without /Resources uses the page's: its fonts are kept")
+    void formWithoutResourcesKeepsPageFonts() throws Exception {
+        try (final var doc = new PDDocument()) {
+            pageWithTextForm(doc).getCOSObject().removeItem(COSName.RESOURCES);
+
+            new UnusedResourceCleaner().cleanPages(doc.getPages());
+
+            assertThat(pageFonts(doc).keySet()).containsExactly(F1);
+        }
+    }
+
+    @Test
+    @DisplayName("A form given the page's /Resources dictionary keeps what it uses")
+    void formSharingPageResourcesKeepsFonts() throws Exception {
+        try (final var doc = new PDDocument()) {
+            pageWithTextForm(doc).getCOSObject().setItem(COSName.RESOURCES, doc.getPage(0).getResources().getCOSObject());
+
+            new UnusedResourceCleaner().cleanPages(doc.getPages());
+
+            assertThat(pageFonts(doc).keySet()).containsExactly(F1);
+        }
+    }
+
+    @Test
+    @DisplayName("A form sharing only the page's /Font dictionary keeps the fonts it uses")
+    void formSharingFontDictionaryKeepsFonts() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var form = pageWithTextForm(doc);
+            final var own = new COSDictionary();
+            own.setItem(COSName.FONT, pageFonts(doc));
+            form.getCOSObject().setItem(COSName.RESOURCES, own);
+
+            new UnusedResourceCleaner().cleanPages(doc.getPages());
+
+            assertThat(pageFonts(doc).keySet()).containsExactly(F1);
+        }
+    }
+
+    @Test
+    @DisplayName("A form with its own resources does not keep the page's fonts")
+    void formWithOwnResourcesIgnored() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var form = pageWithTextForm(doc);
+            form.setResources(new PDResources());
+            form.getResources().put(F1, new PDType1Font(Standard14Fonts.FontName.HELVETICA));
+
+            new UnusedResourceCleaner().cleanPages(doc.getPages());
+
+            assertThat(pageFonts(doc).keySet()).isEmpty();
+            assertThat(doc.getPage(0).getResources().getCOSObject().getCOSDictionary(COSName.XOBJECT).keySet()).containsExactly(FM0);
+        }
+    }
+
+    @Test
+    @DisplayName("A form that cannot be read keeps every page resource")
+    void unreadableFormKeepsEverything() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var form = pageWithTextForm(doc);
+            form.getCOSObject().removeItem(COSName.RESOURCES);
+            form.getCOSObject().setItem(COSName.FILTER, COSName.getPDFName("NoSuchDecode"));
+
+            new UnusedResourceCleaner().cleanPages(doc.getPages());
+
+            assertThat(pageFonts(doc).keySet()).containsExactlyInAnyOrder(F1, F2);
+        }
+    }
+
+    @Test
+    @DisplayName("Default colour spaces apply without being named: they are kept")
+    void defaultColourSpacesKept() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var page = new PDPage();
+            doc.addPage(page);
+            initResources(page);
+            setContent(doc, page, "1 0 0 rg 0 0 10 10 re f");
+            final var colourSpaces = new COSDictionary();
+            colourSpaces.setItem(COSName.getPDFName("DefaultRGB"), COSName.DEVICERGB);
+            colourSpaces.setItem(COSName.getPDFName("DefaultGray"), COSName.DEVICEGRAY);
+            colourSpaces.setItem(COSName.getPDFName("CS0"), COSName.DEVICECMYK);
+            page.getResources().getCOSObject().setItem(COSName.COLORSPACE, colourSpaces);
+
+            new UnusedResourceCleaner().cleanPage(page);
+
+            assertThat(colourSpaces.keySet()).extracting(COSName::getName).containsExactlyInAnyOrder("DefaultRGB", "DefaultGray");
         }
     }
 }

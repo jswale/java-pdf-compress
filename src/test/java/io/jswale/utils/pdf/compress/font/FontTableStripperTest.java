@@ -1,6 +1,8 @@
 package io.jswale.utils.pdf.compress.font;
 
 import org.apache.fontbox.ttf.TTFParser;
+import org.apache.pdfbox.cos.COSDictionary;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.io.RandomAccessReadBuffer;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -70,6 +72,62 @@ class FontTableStripperTest {
                 assertThat(stripper.strip(reloaded)).isEqualTo(1);
                 assertThat(stripper.getSavedBytes()).isPositive();
             }
+        }
+    }
+
+    @Test
+    @DisplayName("The rewritten font drops /DecodeParms: the old predictor would corrupt it")
+    void decodeParmsDropped() throws Exception {
+        final var bytes = new java.io.ByteArrayOutputStream();
+        try (final var doc = new PDDocument()) {
+            final var fontFile = doc.getDocument().createCOSStream();
+            try (final var out = fontFile.createOutputStream(COSName.FLATE_DECODE)) {
+                out.write(font());
+            }
+            final var parms = new COSDictionary();
+            parms.setInt(COSName.PREDICTOR, 1); // no-op predictor: the source font still reads fine
+            fontFile.setItem(COSName.DECODE_PARMS, parms);
+            final var descriptor = new COSDictionary();
+            descriptor.setItem(COSName.TYPE, COSName.FONT_DESC);
+            descriptor.setItem(COSName.FONT_FILE2, fontFile);
+            final var page = new PDPage();
+            doc.addPage(page);
+            page.getCOSObject().setItem(COSName.getPDFName("Descriptor"), descriptor);
+            doc.save(bytes);
+        }
+        try (final var reloaded = org.apache.pdfbox.Loader.loadPDF(bytes.toByteArray())) {
+            assertThat(new FontTableStripper().strip(reloaded)).isEqualTo(1);
+            final var descriptor = reloaded.getPage(0).getCOSObject().getCOSDictionary(COSName.getPDFName("Descriptor"));
+            final var fontFile = descriptor.getCOSStream(COSName.FONT_FILE2);
+            assertThat(fontFile.getItem(COSName.DECODE_PARMS)).isNull();
+            try (final var in = fontFile.createInputStream()) {
+                assertThat(new TTFParser(true).parse(new RandomAccessReadBuffer(in.readAllBytes())).getTableMap()).doesNotContainKey("name");
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("A font file decoding beyond the limit is left as is, not read into the heap")
+    void fontBombLeftAsIs() throws Exception {
+        final var bytes = new java.io.ByteArrayOutputStream();
+        try (final var doc = new PDDocument()) {
+            final var fontFile = doc.getDocument().createCOSStream();
+            try (final var out = fontFile.createOutputStream(COSName.FLATE_DECODE)) {
+                final var chunk = new byte[1 << 20];
+                for (var i = 0; i <= io.jswale.utils.pdf.compress.Limits.MAX_FONT_BYTES >> 20; i++) {
+                    out.write(chunk);
+                }
+            }
+            final var descriptor = new COSDictionary();
+            descriptor.setItem(COSName.TYPE, COSName.FONT_DESC);
+            descriptor.setItem(COSName.FONT_FILE2, fontFile);
+            final var page = new PDPage();
+            doc.addPage(page);
+            page.getCOSObject().setItem(COSName.getPDFName("Descriptor"), descriptor);
+            doc.save(bytes);
+        }
+        try (final var reloaded = org.apache.pdfbox.Loader.loadPDF(bytes.toByteArray())) {
+            assertThat(new FontTableStripper().strip(reloaded)).isZero();
         }
     }
 }

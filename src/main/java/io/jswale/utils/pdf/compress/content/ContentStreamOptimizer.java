@@ -49,9 +49,17 @@ final class ContentStreamOptimizer {
     /** The optimised content, or {@code content} itself when it cannot be rewritten or would not shrink. */
     static byte[] optimize(final byte[] content) {
         try {
-            final var tokens = new PDFStreamParser(content).parse();
+            return optimize(content, PageContent.parse(content));
+        } catch (final IOException | RuntimeException e) {
+            return content;
+        }
+    }
+
+    /** Same as {@link #optimize(byte[])}, with {@code content} already parsed into {@code tokens}. */
+    static byte[] optimize(final byte[] content, final List<Object> tokens) {
+        try {
             final var optimized = write(tokens);
-            if (optimized.length >= content.length || !sameOperators(tokens, new PDFStreamParser(optimized).parse())) {
+            if (optimized.length >= content.length || !sameOperators(tokens, new PDFStreamParser(optimized))) {
                 return content;
             }
             return optimized;
@@ -217,18 +225,15 @@ final class ContentStreamOptimizer {
         out.write(')');
     }
 
-    private static boolean sameOperators(final List<Object> expected, final List<Object> actual) {
-        if (expected.size() != actual.size()) {
-            return false;
-        }
-        for (int i = 0; i < expected.size(); i++) {
-            final var a = expected.get(i);
-            final var b = actual.get(i);
-            if (a instanceof final Operator op ? !(b instanceof final Operator other && op.getName().equals(other.getName()))
-                    : a.getClass() != b.getClass() && !(a instanceof COSNumber && b instanceof COSNumber)) {
+    /** Compared token by token as they are parsed: a second token list would double the heap needed. */
+    private static boolean sameOperators(final List<Object> expected, final PDFStreamParser actual) throws IOException {
+        for (final var a : expected) {
+            final var b = actual.parseNextToken();
+            if (b == null || (a instanceof final Operator op ? !(b instanceof final Operator other && op.getName().equals(other.getName()))
+                    : a.getClass() != b.getClass() && !(a instanceof COSNumber && b instanceof COSNumber))) {
                 return false;
             }
         }
-        return true;
+        return actual.parseNextToken() == null;
     }
 }

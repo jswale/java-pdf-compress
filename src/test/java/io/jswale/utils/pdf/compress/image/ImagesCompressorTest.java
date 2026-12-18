@@ -1,5 +1,6 @@
 package io.jswale.utils.pdf.compress.image;
 
+import java.util.List;
 import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSInteger;
 import org.apache.pdfbox.cos.COSName;
@@ -207,5 +208,103 @@ class ImagesCompressorTest {
         assertThat(ImagesCompressor.effectiveDpi(1224, 792, null, 612, 792)).isEqualTo(144);
         assertThat(ImagesCompressor.effectiveDpi(600, 600, null, 0, 792)).isZero();
         assertThat(ImagesCompressor.effectiveDpi(600, 600, null, 612, 0)).isZero();
+    }
+
+    @Test
+    @DisplayName("An image declared larger than the pixel limit is left as is, not decoded")
+    void hugeImageNotDecoded() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var stream = doc.getDocument().createCOSStream();
+            // A valid white 8000x6500 image: 52 MB decoded, a few KB compressed. Below the limit it would be recompressed.
+            try (final var out = stream.createOutputStream(COSName.FLATE_DECODE)) {
+                final var row = new byte[8_000];
+                java.util.Arrays.fill(row, (byte) 0xFF);
+                for (var y = 0; y < 6_500; y++) {
+                    out.write(row);
+                }
+            }
+            stream.setItem(COSName.TYPE, COSName.XOBJECT);
+            stream.setItem(COSName.SUBTYPE, COSName.IMAGE);
+            stream.setInt(COSName.WIDTH, 8_000);
+            stream.setInt(COSName.HEIGHT, 6_500);
+            stream.setInt(COSName.BITS_PER_COMPONENT, 8);
+            stream.setItem(COSName.COLORSPACE, COSName.DEVICEGRAY);
+            assertThat(8_000L * 6_500).isGreaterThan(io.jswale.utils.pdf.compress.Limits.MAX_IMAGE_PIXELS);
+            final var resources = new PDResources();
+            resources.getCOSObject().setItem(COSName.XOBJECT, new org.apache.pdfbox.cos.COSDictionary());
+            resources.getCOSObject().getCOSDictionary(COSName.XOBJECT).setItem(IM0, stream);
+
+            new ImagesCompressor().compress(doc, resources, 0.3f, 150, true, false, 612, 792, null);
+
+            assertThat(resources.getCOSObject().getCOSDictionary(COSName.XOBJECT).getDictionaryObject(IM0)).isSameAs(stream);
+        }
+    }
+
+    private static PDImageXObject greyImage(final PDDocument doc, final int width, final int height, final byte[] data, final COSName filter) throws Exception {
+        final var stream = doc.getDocument().createCOSStream();
+        try (final var out = filter != null ? stream.createOutputStream(filter) : stream.createRawOutputStream()) {
+            out.write(data);
+        }
+        stream.setItem(COSName.TYPE, COSName.XOBJECT);
+        stream.setItem(COSName.SUBTYPE, COSName.IMAGE);
+        stream.setInt(COSName.WIDTH, width);
+        stream.setInt(COSName.HEIGHT, height);
+        stream.setInt(COSName.BITS_PER_COMPONENT, 8);
+        stream.setItem(COSName.COLORSPACE, COSName.DEVICEGRAY);
+        return new PDImageXObject(new org.apache.pdfbox.pdmodel.common.PDStream(stream), null);
+    }
+
+    @Test
+    @DisplayName("An image whose data decodes far beyond its declared size is not handed to PDFBox")
+    void flateBombNotDecodable() throws Exception {
+        try (final var doc = new PDDocument()) {
+            assertThat(ImagesCompressor.decodable(greyImage(doc, 100, 100, new byte[100 * 100], COSName.FLATE_DECODE))).isTrue();
+            assertThat(ImagesCompressor.decodable(greyImage(doc, 100, 100, new byte[1 << 20], COSName.FLATE_DECODE))).isFalse();
+        }
+    }
+
+    @Test
+    @DisplayName("A JPEG whose header declares more pixels than the limit is not decoded")
+    void jpegHeaderChecked() throws Exception {
+        final var out = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(new BufferedImage(16, 16, BufferedImage.TYPE_BYTE_GRAY), "jpeg", out);
+        final var jpeg = out.toByteArray();
+        try (final var doc = new PDDocument()) {
+            final var small = greyImage(doc, 16, 16, jpeg, null);
+            small.getCOSObject().setItem(COSName.FILTER, COSName.DCT_DECODE);
+            assertThat(ImagesCompressor.decodable(small)).isTrue();
+
+            // SOF0 marker: FF C0, length (2 bytes), precision (1 byte), then height and width.
+            for (var i = 0; i < jpeg.length - 1; i++) {
+                if ((jpeg[i] & 0xFF) == 0xFF && (jpeg[i + 1] & 0xFF) == 0xC0) {
+                    jpeg[i + 5] = jpeg[i + 6] = jpeg[i + 7] = jpeg[i + 8] = (byte) 0xFF; // 65535 x 65535
+                    break;
+                }
+            }
+            final var huge = greyImage(doc, 16, 16, jpeg, null);
+            huge.getCOSObject().setItem(COSName.FILTER, COSName.DCT_DECODE);
+            assertThat(ImagesCompressor.decodable(huge)).isFalse();
+        }
+    }
+
+    @Test
+    @DisplayName("CCITT columns, JPEG 2000 and JBIG2 images are not decoded")
+    void otherCodecsChecked() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var ccitt = greyImage(doc, 16, 16, new byte[8], null);
+            ccitt.getCOSObject().setItem(COSName.FILTER, COSName.CCITTFAX_DECODE);
+            final var parms = new org.apache.pdfbox.cos.COSDictionary();
+            parms.setInt(COSName.COLUMNS, 16);
+            ccitt.getCOSObject().setItem(COSName.DECODE_PARMS, parms);
+            assertThat(ImagesCompressor.decodable(ccitt)).isTrue();
+            parms.setInt(COSName.COLUMNS, Integer.MAX_VALUE);
+            assertThat(ImagesCompressor.decodable(ccitt)).isFalse();
+
+            for (final var filter : List.of(COSName.JPX_DECODE, COSName.JBIG2_DECODE)) {
+                final var image = greyImage(doc, 16, 16, new byte[8], null);
+                image.getCOSObject().setItem(COSName.FILTER, filter);
+                assertThat(ImagesCompressor.decodable(image)).as(filter.getName()).isFalse();
+            }
+        }
     }
 }

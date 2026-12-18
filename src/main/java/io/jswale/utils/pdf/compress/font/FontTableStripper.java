@@ -1,5 +1,7 @@
 package io.jswale.utils.pdf.compress.font;
 
+import io.jswale.utils.pdf.compress.Limits;
+import io.jswale.utils.pdf.compress.content.PageContent;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.cos.COSStream;
@@ -38,13 +40,17 @@ public final class FontTableStripper {
                 continue;
             }
             final byte[] font;
-            try (final var in = fontFile.createInputStream()) {
-                font = in.readAllBytes();
+            try {
+                font = PageContent.decode(fontFile, Limits.MAX_FONT_BYTES);
+            } catch (final IOException e) {
+                continue; // too large or broken: left as is
             }
             final var smaller = dropTables(font, UNUSED_TABLES);
             if (smaller == null) {
                 continue;
             }
+            // The new data is plain FlateDecode: parameters of the old filters (a predictor) would corrupt it.
+            fontFile.removeItem(COSName.DECODE_PARMS);
             try (final var out = fontFile.createOutputStream(COSName.FLATE_DECODE)) {
                 out.write(smaller);
             }

@@ -1,6 +1,10 @@
 package io.jswale.utils.pdf.compress.resource;
 
+import io.jswale.utils.pdf.compress.Crc32Forgery;
+import io.jswale.utils.pdf.compress.Limits;
 import org.apache.pdfbox.cos.COSArray;
+import org.apache.pdfbox.cos.COSBase;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSInteger;
 import org.apache.pdfbox.cos.COSName;
@@ -13,6 +17,7 @@ import org.junit.jupiter.api.Test;
 
 import java.awt.image.BufferedImage;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -262,5 +267,153 @@ class StreamDeduplicatorTest {
 
     private static COSDictionary cidFont(final COSDictionary type0) {
         return (COSDictionary) type0.getCOSArray(COSName.DESCENDANT_FONTS).getObject(0);
+    }
+
+    private static COSStream rawGreyImage(final PDDocument doc, final int width, final int height, final byte[] data) throws Exception {
+        final var stream = doc.getDocument().createCOSStream();
+        try (final var out = stream.createRawOutputStream()) {
+            out.write(data);
+        }
+        stream.setItem(COSName.TYPE, COSName.XOBJECT);
+        stream.setItem(COSName.SUBTYPE, COSName.IMAGE);
+        stream.setInt(COSName.WIDTH, width);
+        stream.setInt(COSName.HEIGHT, height);
+        stream.setInt(COSName.BITS_PER_COMPONENT, 8);
+        stream.setItem(COSName.COLORSPACE, COSName.DEVICEGRAY);
+        return stream;
+    }
+
+    /** Runs the deduplicator on two pages, each holding one image as Im0; returns the second page's image. */
+    private static COSBase dedupTwo(final PDDocument doc, final COSStream first, final COSStream second) {
+        final var deduplicator = new StreamDeduplicator();
+        for (final var image : new COSStream[]{first, second}) {
+            final var resources = new PDResources();
+            final var xobjects = new COSDictionary();
+            xobjects.setItem(COSName.getPDFName("Im0"), image);
+            resources.getCOSObject().setItem(COSName.XOBJECT, xobjects);
+            deduplicator.deduplicateResources(resources);
+            if (image == second) {
+                return xobjects.getDictionaryObject(COSName.getPDFName("Im0"));
+            }
+        }
+        throw new IllegalStateException();
+    }
+
+    @Test
+    @DisplayName("Two different images with the same CRC32 are not merged")
+    void crcCollisionNotMerged() throws Exception {
+        final var first = "1111111111112222".getBytes(StandardCharsets.US_ASCII);
+        final var second = Crc32Forgery.forge("999999999999".getBytes(StandardCharsets.US_ASCII), Crc32Forgery.crc32(first));
+        try (final var doc = new PDDocument()) {
+            final var image = rawGreyImage(doc, 4, 4, second);
+            assertThat(dedupTwo(doc, rawGreyImage(doc, 4, 4, first), image)).isSameAs(image);
+        }
+    }
+
+    @Test
+    @DisplayName("Same bytes with Width and Height swapped are different images")
+    void swappedDimensionsNotMerged() throws Exception {
+        final var data = new byte[32];
+        for (var i = 0; i < data.length; i++) {
+            data[i] = (byte) (i * 8);
+        }
+        try (final var doc = new PDDocument()) {
+            final var image = rawGreyImage(doc, 8, 4, data);
+            assertThat(dedupTwo(doc, rawGreyImage(doc, 4, 8, data), image)).isSameAs(image);
+        }
+    }
+
+    @Test
+    @DisplayName("Equal images listing their keys in another order are merged")
+    void keyOrderIgnored() throws Exception {
+        final var data = new byte[16];
+        try (final var doc = new PDDocument()) {
+            final var first = rawGreyImage(doc, 4, 4, data);
+            final var second = doc.getDocument().createCOSStream();
+            try (final var out = second.createRawOutputStream()) {
+                out.write(data);
+            }
+            for (final var key : List.of(COSName.COLORSPACE, COSName.BITS_PER_COMPONENT, COSName.HEIGHT, COSName.WIDTH, COSName.SUBTYPE, COSName.TYPE)) {
+                second.setItem(key, first.getItem(key));
+            }
+            assertThat(dedupTwo(doc, first, second)).isSameAs(first);
+        }
+    }
+
+    @Test
+    @DisplayName("Deeply nested forms are followed up to the limit, without overflowing the stack")
+    void deepNestingStopsAtLimit() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var top = new PDResources();
+            var parent = top.getCOSObject();
+            for (var i = 0; i < 5_000; i++) {
+                final var form = doc.getDocument().createCOSStream();
+                form.setItem(COSName.TYPE, COSName.XOBJECT);
+                form.setItem(COSName.SUBTYPE, COSName.FORM);
+                final var xobjects = new COSDictionary();
+                xobjects.setItem(COSName.getPDFName("Fm0"), form);
+                parent.setItem(COSName.XOBJECT, xobjects);
+                final var resources = new COSDictionary();
+                form.setItem(COSName.RESOURCES, resources);
+                parent = resources;
+            }
+            final var deduplicator = new StreamDeduplicator();
+            deduplicator.deduplicateResources(top);
+            assertThat(deduplicator.getTotalStreams()).isBetween(1, Limits.MAX_DEPTH + 1);
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(10)
+    @DisplayName("Arrays that each hold the next one twice are hashed once each, not 2^60 times")
+    void sharedArraysHashedOnce() throws Exception {
+        COSBase next = COSInteger.ONE;
+        for (var i = 0; i < 60; i++) {
+            final var array = new COSArray();
+            array.add(next);
+            array.add(next);
+            next = array;
+        }
+        try (final var doc = new PDDocument()) {
+            final var first = rawGreyImage(doc, 4, 4, new byte[16]);
+            first.setItem(COSName.getPDFName("Foo"), next);
+            final var second = rawGreyImage(doc, 4, 4, new byte[16]);
+            second.setItem(COSName.getPDFName("Foo"), next);
+            assertThat(dedupTwo(doc, first, second)).isSameAs(first);
+        }
+    }
+
+    @Test
+    @DisplayName("An object too deep to hash does not later hash like a cycle, equal to any other")
+    void failedHashNotLeftInProgress() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var masks = new COSStream[2];
+            for (var m = 0; m < 2; m++) {
+                masks[m] = rawGreyImage(doc, 4, 4, new byte[]{(byte) m});
+                COSBase deep = COSInteger.get(m);
+                for (var i = 0; i <= Limits.MAX_DEPTH; i++) {
+                    final var array = new COSArray();
+                    array.add(deep);
+                    deep = array;
+                }
+                masks[m].setItem(COSName.getPDFName("Foo"), deep);
+            }
+            final var first = rawGreyImage(doc, 4, 4, new byte[16]);
+            first.setItem(COSName.SMASK, masks[0]);
+            final var second = rawGreyImage(doc, 4, 4, new byte[16]);
+            second.setItem(COSName.SMASK, masks[1]);
+
+            final var deduplicator = new StreamDeduplicator();
+            final var resources = new PDResources();
+            final var xobjects = new COSDictionary();
+            xobjects.setItem(COSName.getPDFName("M0"), masks[0]);
+            xobjects.setItem(COSName.getPDFName("M1"), masks[1]);
+            xobjects.setItem(COSName.getPDFName("Im0"), first);
+            xobjects.setItem(COSName.getPDFName("Im1"), second);
+            resources.getCOSObject().setItem(COSName.XOBJECT, xobjects);
+            deduplicator.deduplicateResources(resources);
+
+            assertThat(xobjects.getDictionaryObject(COSName.getPDFName("Im1"))).isSameAs(second);
+        }
     }
 }

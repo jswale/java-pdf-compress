@@ -4,6 +4,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
+import io.jswale.utils.pdf.compress.Limits;
+import io.jswale.utils.pdf.compress.content.PageContent;
+import org.apache.pdfbox.cos.COSArray;
+import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -15,8 +19,10 @@ import org.apache.pdfbox.pdmodel.graphics.image.JPEGFactory;
 import org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 
+import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -41,6 +47,13 @@ public class ImagesCompressor {
     private long compressedSizeSum = 0;
 
     public void compress(final PDDocument document, final PDResources resources, final float compressionQuality, final int targetDpi, final boolean convertToGreyscale, final boolean bilevel, final float pageWidthPt, final float pageHeightPt, final Map<COSStream, Float> effectiveDpiMap) throws IOException {
+        compress(document, resources, compressionQuality, targetDpi, convertToGreyscale, bilevel, pageWidthPt, pageHeightPt, effectiveDpiMap, 0);
+    }
+
+    private void compress(final PDDocument document, final PDResources resources, final float compressionQuality, final int targetDpi, final boolean convertToGreyscale, final boolean bilevel, final float pageWidthPt, final float pageHeightPt, final Map<COSStream, Float> effectiveDpiMap, final int depth) throws IOException {
+        if (resources == null || depth > Limits.MAX_DEPTH) {
+            return;
+        }
         final var names = new ArrayList<COSName>();
         resources.getXObjectNames().forEach(names::add);
         for (final var name : names) {
@@ -55,7 +68,7 @@ public class ImagesCompressor {
             // Recurse into Form XObjects (stamps, annotations, etc.)
             if (xobject instanceof PDFormXObject formXObject) {
                 if (formXObject.getResources() != null && visitedFormXObjects.add(formXObject.getCOSObject())) {
-                    compress(document, formXObject.getResources(), compressionQuality, targetDpi, convertToGreyscale, bilevel, pageWidthPt, pageHeightPt, effectiveDpiMap);
+                    compress(document, formXObject.getResources(), compressionQuality, targetDpi, convertToGreyscale, bilevel, pageWidthPt, pageHeightPt, effectiveDpiMap, depth + 1);
                 }
                 continue;
             }
@@ -75,7 +88,10 @@ public class ImagesCompressor {
             totalImages++;
 
             // A stencil mask is a shape, and a colour-key /Mask matches exact colours: JPEG breaks both.
-            if (imageXObject.isStencil() || dict.getDictionaryObject(COSName.MASK) != null) {
+            // PDFBox decodes the whole image in memory: one larger than the limit is left as is.
+            if (imageXObject.isStencil() || dict.getDictionaryObject(COSName.MASK) != null
+                    || (long) imageXObject.getWidth() * imageXObject.getHeight() > Limits.MAX_IMAGE_PIXELS
+                    || !decodable(imageXObject)) {
                 imageCache.put(dict, imageXObject);
                 continue;
             }
@@ -146,6 +162,62 @@ public class ImagesCompressor {
         }
     }
 
+
+    /**
+     * Whether PDFBox decodes the image within {@link Limits#MAX_IMAGE_PIXELS}: it decodes the whole stream
+     * whatever /Width and /Height say, so 1 MB of FlateDecode data can expand to 1 GB, and a JPEG header
+     * can declare 4 billion pixels. The other filters are decoded once here, into nothing, to measure them.
+     */
+    static boolean decodable(final PDImageXObject image) {
+        final var stream = image.getCOSObject();
+        try {
+            final var filters = image.getStream().getFilters();
+            if (filters.contains(COSName.JPX_DECODE) || filters.contains(COSName.JBIG2_DECODE)) {
+                return false; // already compact, and decoded by plug-ins this check cannot bound
+            }
+            final var last = filters.isEmpty() ? null : filters.get(filters.size() - 1);
+            if (COSName.DCT_DECODE.equals(last)) {
+                return filters.size() == 1 && jpegPixels(stream) <= Limits.MAX_IMAGE_PIXELS;
+            }
+            if (COSName.CCITTFAX_DECODE.equals(last)) {
+                return filters.size() == 1 && ccittPixels(stream, image.getHeight()) <= Limits.MAX_IMAGE_PIXELS;
+            }
+            final var rowBytes = ((long) image.getWidth() * image.getColorSpace().getNumberOfComponents() * image.getBitsPerComponent() + 7) / 8;
+            // Twice the size needed: some producers pad the data.
+            PageContent.decode(stream, 2 * rowBytes * image.getHeight() + 1024, OutputStream.nullOutputStream());
+            return true;
+        } catch (final IOException | RuntimeException e) {
+            log.atTrace().log(() -> "Image left as is: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** Pixels the JPEG header declares, read without decoding the image. */
+    private static long jpegPixels(final COSStream stream) throws IOException {
+        try (final var in = stream.createRawInputStream(); final var iis = ImageIO.createImageInputStream(in)) {
+            final var readers = ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) {
+                throw new IOException("Not a JPEG");
+            }
+            final var reader = readers.next();
+            try {
+                reader.setInput(iis);
+                return (long) reader.getWidth(0) * reader.getHeight(0);
+            } finally {
+                reader.dispose();
+            }
+        }
+    }
+
+    /** Pixels PDFBox allocates for a CCITT image: /Columns of the parameters by the rows. */
+    private static long ccittPixels(final COSStream stream, final int height) {
+        var parms = stream.getDictionaryObject(COSName.DECODE_PARMS, COSName.DP);
+        if (parms instanceof final COSArray array) {
+            parms = array.getObject(0);
+        }
+        final var dict = parms instanceof final COSDictionary d ? d : new COSDictionary();
+        return (long) dict.getInt(COSName.COLUMNS, 1728) * Math.max(dict.getInt(COSName.ROWS, 0), height);
+    }
 
     /**
      * DPI the image is rendered at, 0 when unknown. Without the CTM-derived value, assume the

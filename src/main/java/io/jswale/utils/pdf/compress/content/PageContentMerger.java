@@ -1,16 +1,17 @@
 package io.jswale.utils.pdf.compress.content;
 
-import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.zip.CRC32;
 
 /**
  * Merges each page's content streams into a single compacted FlateDecode stream, and makes pages
@@ -19,25 +20,41 @@ import java.util.zip.CRC32;
  */
 public final class PageContentMerger {
 
+    private final PDDocument document;
+    // SHA-256 of the content: a 32-bit checksum can be forged so that a page shows another page's content.
     private final Map<String, COSStream> cache = new HashMap<>();
 
-    public void merge(final PDDocument document) throws IOException {
+    public PageContentMerger(final PDDocument document) {
+        this.document = document;
+    }
+
+    /** Merges every page whose content can be read; the others are left as they are. */
+    public void mergeAll() {
+        final var reader = new PageContent();
         for (final var page : document.getPages()) {
-            final var contentBytes = readContents(page);
-            if (contentBytes == null) continue;
-            final var crc = new CRC32();
-            crc.update(contentBytes);
-            final var cacheKey = crc.getValue() + ":" + contentBytes.length;
-            var mergedStream = cache.get(cacheKey);
-            if (mergedStream == null) {
-                mergedStream = document.getDocument().createCOSStream();
-                try (final var out = mergedStream.createOutputStream(COSName.FLATE_DECODE)) {
-                    out.write(ContentStreamOptimizer.optimize(contentBytes));
+            try {
+                final var content = reader.read(page);
+                if (content != null) {
+                    merge(page, content, PageContent.parse(content));
                 }
-                cache.put(cacheKey, mergedStream);
+            } catch (final IOException e) {
+                // Unreadable or too large: the page keeps its content.
             }
-            page.getCOSObject().setItem(COSName.CONTENTS, mergedStream);
         }
+    }
+
+    /** Replaces the page content with the compacted {@code content}, already parsed into {@code tokens}. */
+    public void merge(final PDPage page, final byte[] content, final List<Object> tokens) throws IOException {
+        final var key = sha256(content);
+        var mergedStream = cache.get(key);
+        if (mergedStream == null) {
+            mergedStream = document.getDocument().createCOSStream();
+            try (final var out = mergedStream.createOutputStream(COSName.FLATE_DECODE)) {
+                out.write(ContentStreamOptimizer.optimize(content, tokens));
+            }
+            cache.put(key, mergedStream);
+        }
+        page.getCOSObject().setItem(COSName.CONTENTS, mergedStream);
     }
 
     /** Number of distinct content streams written so far. */
@@ -45,28 +62,11 @@ public final class PageContentMerger {
         return cache.size();
     }
 
-    // Read each COSStream directly instead of page.getContents(), which routes through
-    // COSArrayInputStream and logs EOF as ERROR at each sub-stream boundary.
-    static byte[] readContents(final PDPage page) throws IOException {
-        final var contentsObj = page.getCOSObject().getDictionaryObject(COSName.CONTENTS);
-        if (contentsObj instanceof COSStream cosStream) {
-            try (final var s = cosStream.createInputStream()) {
-                return s.readAllBytes();
-            }
+    static String sha256(final byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (final NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Every JVM provides SHA-256", e);
         }
-        if (!(contentsObj instanceof COSArray contentsArray)) {
-            return null;
-        }
-        final var baos = new ByteArrayOutputStream();
-        for (int i = 0; i < contentsArray.size(); i++) {
-            if (contentsArray.getObject(i) instanceof COSStream cosStream) {
-                try (final var s = cosStream.createInputStream()) {
-                    s.transferTo(baos);
-                }
-                // A content array is one stream split at token boundaries: "Q" + "q" must not become "Qq".
-                baos.write('\n');
-            }
-        }
-        return baos.size() > 0 ? baos.toByteArray() : null;
     }
 }

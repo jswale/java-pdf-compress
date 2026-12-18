@@ -1,5 +1,6 @@
 package io.jswale.utils.pdf.compress.image;
 
+import org.junit.jupiter.api.Timeout;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -155,6 +156,65 @@ class ImageDpiAnalyzerTest {
             final var odd = new COSDictionary();
             odd.setItem(COSName.XOBJECT, xobjects);
             assertThat(hasImage(odd)).isFalse();
+        }
+    }
+
+    private static PDFormXObject form(final PDDocument doc, final String content, final COSName name, final org.apache.pdfbox.pdmodel.graphics.PDXObject drawn) throws Exception {
+        final var form = new PDFormXObject(new PDStream(doc, new ByteArrayInputStream(content.getBytes(StandardCharsets.US_ASCII))));
+        form.setResources(new PDResources());
+        form.getResources().put(name, drawn);
+        form.setBBox(new org.apache.pdfbox.pdmodel.common.PDRectangle(0, 0, 1, 1));
+        return form;
+    }
+
+    @Test
+    @Timeout(10)
+    @DisplayName("Forms that each draw the next one 100 times, 6 levels deep, are not expanded 10^12 times")
+    void billionLaughs() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var image = image(doc, 300, 300);
+            org.apache.pdfbox.pdmodel.graphics.PDXObject next = image;
+            for (var level = 0; level < 6; level++) {
+                next = form(doc, "/N Do ".repeat(100), COSName.getPDFName("N"), next);
+            }
+            final var resources = new PDResources();
+            resources.put(FM0, (PDFormXObject) next);
+            final var analyzer = new ImageDpiAnalyzer();
+            analyzer.analyzePage(page(doc, resources, "q 72 0 0 72 0 0 cm /Fm0 Do Q"));
+
+            assertThat(analyzer.getMinEffectiveDpiMap().get(image.getCOSObject())).isCloseTo(300f, within(0.01f));
+        }
+    }
+
+    @Test
+    @DisplayName("An image inside a form that cannot be read is never downscaled")
+    void unreadableFormNeverDownscales() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var image = image(doc, 300, 300);
+            final var form = form(doc, "/Im0 Do", IM0, image);
+            form.getCOSObject().setItem(COSName.FILTER, COSName.getPDFName("NoSuchDecode"));
+            final var resources = new PDResources();
+            resources.put(FM0, form);
+            final var analyzer = new ImageDpiAnalyzer();
+            analyzer.analyzePage(page(doc, resources, "q 72 0 0 72 0 0 cm /Fm0 Do Q"));
+
+            assertThat(analyzer.getMinEffectiveDpiMap().get(image.getCOSObject())).isZero();
+        }
+    }
+
+    @Test
+    @DisplayName("An image on a page whose content cannot be read is never downscaled")
+    void unreadablePageNeverDownscales() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var image = image(doc, 300, 300);
+            final var resources = new PDResources();
+            resources.put(IM0, image);
+            final var page = page(doc, resources, "q 72 0 0 72 0 0 cm /Im0 Do Q");
+            page.getCOSObject().getCOSStream(COSName.CONTENTS).setItem(COSName.FILTER, COSName.getPDFName("NoSuchDecode"));
+            final var analyzer = new ImageDpiAnalyzer();
+            analyzer.analyzePage(page);
+
+            assertThat(analyzer.getMinEffectiveDpiMap().get(image.getCOSObject())).isZero();
         }
     }
 }
