@@ -19,6 +19,7 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
@@ -28,8 +29,9 @@ import java.util.Set;
  *
  * <p>A coordinate keeps the decimals that move the drawing by at most {@value #MAX_ERROR_PT} pt
  * on the page: the current magnification (cm, and Tm inside text objects) is tracked so that a
- * value drawn 1000 times larger keeps 3 more decimals. Matrices themselves are only stripped of
- * trailing zeros; colour components keep 3 decimals (under 1/255).</p>
+ * value drawn 1000 times larger keeps 3 more decimals. Matrices, and the text state whose error
+ * adds up from glyph to glyph or line to line (Tc, Tw, Tf, Td...), are only stripped of trailing
+ * zeros; colour components keep 3 decimals (under 1/255).</p>
  *
  * <p>Graphics-state operators PDFBox does not know are kept as they are: the parser turns any
  * unknown token into an operator.</p>
@@ -39,9 +41,13 @@ final class ContentStreamOptimizer {
     static final double MAX_ERROR_PT = 0.005;
     private static final int COLOUR_DECIMALS = 3;
     private static final int MAX_DECIMALS = 6;
-    private static final Set<String> MATRIX_OPERATORS = Set.of("cm", "Tm");
+    // Kept exact: matrices, and text state whose error adds up. Tc and Tw apply to every glyph or
+    // space, Tf scales every glyph width, TD moves relative to the previous line; and a state
+    // set before Tm is used under a magnification not known yet (a barcode drawn with ".13699 Tc"
+    // rounded to ".14" drifted 3.6 pt over 100 glyphs).
+    private static final Set<String> EXACT_OPERATORS = Set.of("cm", "Tm", "Tc", "Tw", "Tz", "TL", "Ts", "Tf", "TD", "\"");
     private static final Set<String> COLOUR_OPERATORS = Set.of("g", "G", "rg", "RG", "k", "K", "sc", "SC", "scn", "SCN");
-    private static final Set<String> TEXT_SPACE_OPERATORS = Set.of("Td", "TD", "Tc", "Tw", "TL", "Ts", "Tf", "TJ", "Tj", "'", "\"");
+    private static final Set<String> TEXT_SPACE_OPERATORS = Set.of("TJ", "Tj", "'");
 
     private ContentStreamOptimizer() {
     }
@@ -75,6 +81,9 @@ final class ContentStreamOptimizer {
         var magnification = 1.0;
         var textMagnification = 1.0;
         var needSpace = false;
+        // Td moves relative to the previous line: what rounding took from one move is given to the next,
+        // so that line N is not N rounding errors away from where it was.
+        final var residual = new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO};
         for (final var token : tokens) {
             if (!(token instanceof final Operator operator)) {
                 operands.add(token);
@@ -86,15 +95,24 @@ final class ContentStreamOptimizer {
                 throw new IOException("inline image");
             }
             final int decimals;
-            if (MATRIX_OPERATORS.contains(name)) {
+            if (EXACT_OPERATORS.contains(name)) {
                 decimals = -1;
             } else if (COLOUR_OPERATORS.contains(name)) {
                 decimals = COLOUR_DECIMALS;
             } else {
                 decimals = decimals(TEXT_SPACE_OPERATORS.contains(name) ? magnification * textMagnification : magnification);
             }
-            for (final var operand : operands) {
-                needSpace = writeToken(operand, decimals, out, needSpace);
+            if ("Td".equals(name) && operands.size() == 2 && operands.stream().allMatch(COSNumber.class::isInstance)) {
+                for (var k = 0; k < 2; k++) {
+                    final var exact = new BigDecimal(Float.toString(((COSNumber) operands.get(k)).floatValue())).add(residual[k]);
+                    final var rounded = exact.setScale(Math.max(decimals, 0), RoundingMode.HALF_EVEN);
+                    residual[k] = exact.subtract(rounded);
+                    needSpace = writeText(format(rounded), out, needSpace);
+                }
+            } else {
+                for (final var operand : operands) {
+                    needSpace = writeToken(operand, decimals, out, needSpace);
+                }
             }
             if (needSpace) {
                 out.write(' ');
@@ -107,8 +125,14 @@ final class ContentStreamOptimizer {
                 case "q" -> saved.push(magnification);
                 case "Q" -> magnification = saved.isEmpty() ? magnification : saved.pop();
                 case "cm" -> magnification *= norm(operands);
-                case "BT" -> textMagnification = 1.0;
-                case "Tm" -> textMagnification = norm(operands);
+                case "BT" -> {
+                    textMagnification = 1.0;
+                    Arrays.fill(residual, BigDecimal.ZERO);
+                }
+                case "Tm" -> {
+                    textMagnification = norm(operands);
+                    Arrays.fill(residual, BigDecimal.ZERO);
+                }
                 default -> {
                 }
             }
@@ -182,6 +206,10 @@ final class ContentStreamOptimizer {
         } else {
             throw new IOException("Unsupported content token: " + token);
         }
+        return writeText(text, out, needSpace);
+    }
+
+    private static boolean writeText(final String text, final ByteArrayOutputStream out, final boolean needSpace) throws IOException {
         if (needSpace) {
             out.write(' ');
         }
@@ -195,6 +223,11 @@ final class ContentStreamOptimizer {
         if (decimals >= 0 && number.scale() > decimals) {
             number = number.setScale(decimals, RoundingMode.HALF_EVEN);
         }
+        return format(number);
+    }
+
+    /** "0.50" → ".5", "-0.25" → "-.25", "2.0" → "2". */
+    private static String format(final BigDecimal number) {
         if (number.signum() == 0) {
             return "0";
         }

@@ -72,15 +72,28 @@ class FontSubstitutorTest {
     }
 
     @Test
-    @DisplayName("Calibri is substituted with Helvetica")
-    void calibriSubstitutedToHelvetica() throws Exception {
-        try (final var doc = docWithFont("Calibri")) {
-            final var substitutor = new FontSubstitutor();
-            substitutor.substitute(doc);
+    @DisplayName("Fonts narrower or wider than their standard counterpart are kept: Helvetica glyphs would overlap")
+    void otherMetricsKept() throws Exception {
+        for (final var name : java.util.List.of("Calibri", "Verdana-Bold", "Georgia", "Consolas", "ArialNarrow")) {
+            try (final var doc = docWithFont(name)) {
+                final var substitutor = new FontSubstitutor();
+                substitutor.substitute(doc);
 
-            final var font = getFontFromPage(doc.getPage(0), "F1");
-            assertThat(font.getNameAsString(COSName.BASE_FONT)).isEqualTo("Helvetica");
-            assertThat(substitutor.getSubstitutedFonts()).isEqualTo(1);
+                assertThat(getFontFromPage(doc.getPage(0), "F1").getNameAsString(COSName.BASE_FONT)).as(name).isEqualTo(name);
+                assertThat(substitutor.getSubstitutedFonts()).isZero();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("PostScript and Windows names of the same family are substituted alike")
+    void nameVariants() throws Exception {
+        for (final var entry : java.util.Map.of("Arial,BoldItalic", "Helvetica-BoldOblique", "TimesNewRomanPS-BoldMT", "Times-Bold",
+                "CourierNewPSMT", "Courier", "CourierNewPS-ItalicMT", "Courier-Oblique").entrySet()) {
+            try (final var doc = docWithFont(entry.getKey())) {
+                new FontSubstitutor().substitute(doc);
+                assertThat(getFontFromPage(doc.getPage(0), "F1").getNameAsString(COSName.BASE_FONT)).as(entry.getKey()).isEqualTo(entry.getValue());
+            }
         }
     }
 
@@ -133,7 +146,7 @@ class FontSubstitutorTest {
 
             final var page2 = new PDPage();
             doc.addPage(page2);
-            addFontToPage(page2, "F2", "Calibri");
+            addFontToPage(page2, "F2", "TimesNewRomanPSMT");
 
             final var substitutor = new FontSubstitutor();
             substitutor.substitute(doc);
@@ -158,7 +171,7 @@ class FontSubstitutorTest {
     @Test
     @DisplayName("Substituted font dictionary has Type1 subtype set")
     void substitutedFontHasType1Subtype() throws Exception {
-        try (final var doc = docWithFont("Verdana")) {
+        try (final var doc = docWithFont("CourierNew")) {
             final var substitutor = new FontSubstitutor();
             substitutor.substitute(doc);
 
@@ -247,7 +260,7 @@ class FontSubstitutorTest {
     @Test
     @DisplayName("Glyph widths of the original font are kept, so the text keeps its layout")
     void widthsAreKept() throws Exception {
-        try (final var doc = docWithFont("Calibri")) {
+        try (final var doc = docWithFont("ArialMT")) {
             final var original = getFontFromPage(doc.getPage(0), "F1");
             final var widths = new COSArray();
             widths.add(COSInteger.get(226));

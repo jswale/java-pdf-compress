@@ -307,4 +307,49 @@ class ImagesCompressorTest {
             }
         }
     }
+
+    private static byte[] jpeg(final BufferedImage image, final float quality) throws Exception {
+        final var out = new java.io.ByteArrayOutputStream();
+        final var writer = javax.imageio.ImageIO.getImageWritersByFormatName("jpeg").next();
+        final var params = writer.getDefaultWriteParam();
+        params.setCompressionMode(javax.imageio.ImageWriteParam.MODE_EXPLICIT);
+        params.setCompressionQuality(quality);
+        try (final var ios = javax.imageio.ImageIO.createImageOutputStream(out)) {
+            writer.setOutput(ios);
+            writer.write(null, new javax.imageio.IIOImage(image, null, null), params);
+        }
+        writer.dispose();
+        return out.toByteArray();
+    }
+
+    @Test
+    @DisplayName("The JPEG quality is read back from the quantisation table")
+    void jpegQualityEstimated() throws Exception {
+        // Below ~15 the table saturates at 255 and the estimate reads a bit high: still far below the target.
+        assertThat(ImagesCompressor.jpegQuality(jpeg(noise(BufferedImage.TYPE_INT_RGB), 0.1f))).isBetween(8, 20);
+        for (final var quality : new int[]{30, 50, 75, 90}) {
+            assertThat(ImagesCompressor.jpegQuality(jpeg(noise(BufferedImage.TYPE_INT_RGB), quality / 100f)))
+                    .as("quality %d", quality).isBetween(quality - 2, quality + 2);
+        }
+        assertThat(ImagesCompressor.jpegQuality(new byte[]{(byte) 0xFF, (byte) 0xD8})).isEqualTo(-1);
+    }
+
+    @Test
+    @DisplayName("A JPEG already at the target quality and resolution is kept: encoding it again only loses quality")
+    void compressedJpegKept() throws Exception {
+        try (final var doc = new PDDocument()) {
+            final var low = JPEGFactory.createFromByteArray(doc, jpeg(noise(BufferedImage.TYPE_INT_RGB), 0.3f));
+            assertThat(compressSingleKept(doc, low)).isSameAs(low.getCOSObject());
+            final var high = JPEGFactory.createFromByteArray(doc, jpeg(noise(BufferedImage.TYPE_INT_RGB), 0.9f));
+            assertThat(compressSingleKept(doc, high)).isNotSameAs(high.getCOSObject());
+        }
+    }
+
+    private static Object compressSingleKept(final PDDocument doc, final PDImageXObject image) throws Exception {
+        final var resources = new PDResources();
+        resources.put(IM0, image);
+        // drawn at 72 DPI: no downscale
+        new ImagesCompressor().compress(doc, resources, 0.3f, 150, false, false, 600, 600, null);
+        return resources.getCOSObject().getCOSDictionary(COSName.XOBJECT).getDictionaryObject(IM0);
+    }
 }

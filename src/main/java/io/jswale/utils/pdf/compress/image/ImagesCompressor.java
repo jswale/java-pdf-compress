@@ -26,6 +26,7 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -80,7 +81,7 @@ public class ImagesCompressor {
             final var dict = imageXObject.getCOSObject();
             final var cached = imageCache.get(dict);
             if (cached != null) {
-                log.atTrace().log(() -> "Image " + name + " already processed, getting from cache");
+                if (log.isTraceEnabled()) { log.trace("Image " + name + " already processed, getting from cache"); }
                 resources.put(name, cached);
                 cachedImages++;
                 continue;
@@ -100,6 +101,10 @@ public class ImagesCompressor {
             try {
                 final var precomputedDpi = effectiveDpiMap != null ? effectiveDpiMap.get(dict) : null;
                 final var effectiveDpi = effectiveDpi(imageXObject.getWidth(), imageXObject.getHeight(), precomputedDpi, pageWidthPt, pageHeightPt);
+                if (!bilevel && alreadyCompressed(imageXObject, effectiveDpi, targetDpi, convertToGreyscale, compressionQuality)) {
+                    imageCache.put(dict, imageXObject);
+                    continue;
+                }
 
                 // Decode without the soft mask (kept as is below) and, for images far above the
                 // target, at a reduced resolution: a 600 DPI A4 scan no longer needs ~100 MB of heap.
@@ -125,7 +130,7 @@ public class ImagesCompressor {
                     finalizeCompressed(resources, name, dict, compressedImage, compressedSize, originalSize);
                 } else {
                     imageCache.put(dict, imageXObject);
-                    log.atTrace().log(() -> "Skip image - Compression would increase file size");
+                    if (log.isTraceEnabled()) { log.trace("Skip image - Compression would increase file size"); }
                 }
             } catch (Exception e) {
                 imageCache.put(dict, imageXObject);
@@ -145,11 +150,11 @@ public class ImagesCompressor {
         if (log.isTraceEnabled()) {
             log.trace("Output filter: {}", compressedImage.getCOSObject().getItem(COSName.FILTER));
         }
-        log.atDebug().log(() -> String.format("Image %s compressed from %d bytes to %d bytes (%.2f%% reduction)",
+        if (log.isDebugEnabled()) { log.debug(String.format("Image %s compressed from %d bytes to %d bytes (%.2f%% reduction)",
                 name.getName(),
                 originalSize,
                 compressedSize,
-                (1 - (compressedSize / (double) originalSize)) * 100));
+                (1 - (compressedSize / (double) originalSize)) * 100)); }
     }
 
     private PDImageXObject getCompressedImage(final PDDocument document, final float compressionQuality, final boolean convertToGreyscale, final BufferedImage rgbImage) throws IOException {
@@ -157,7 +162,7 @@ public class ImagesCompressor {
         try {
             return JPEGFactory.createFromByteArray(document, ImageTransforms.encodeJpeg(processedImage, compressionQuality));
         } catch (Exception e) {
-            log.atTrace().log(() -> "JPEG compression failed, using lossless: " + e.getMessage());
+            if (log.isTraceEnabled()) { log.trace("JPEG compression failed, using lossless: " + e.getMessage()); }
             return LosslessFactory.createFromImage(document, processedImage);
         }
     }
@@ -187,9 +192,67 @@ public class ImagesCompressor {
             PageContent.decode(stream, 2 * rowBytes * image.getHeight() + 1024, OutputStream.nullOutputStream());
             return true;
         } catch (final IOException | RuntimeException e) {
-            log.atTrace().log(() -> "Image left as is: " + e.getMessage());
+            if (log.isTraceEnabled()) { log.trace("Image left as is: " + e.getMessage()); }
             return false;
         }
+    }
+
+    /**
+     * A JPEG already at the target quality or below, that needs neither downscaling nor greyscale:
+     * encoding it again would only lose quality, on every run over the same file.
+     */
+    static boolean alreadyCompressed(final PDImageXObject image, final double effectiveDpi, final int targetDpi,
+                                     final boolean greyscale, final float quality) throws IOException {
+        if (!List.of(COSName.DCT_DECODE).equals(image.getStream().getFilters())
+                || effectiveDpi * 0.9 > targetDpi
+                || greyscale && image.getColorSpace().getNumberOfComponents() > 1) {
+            return false;
+        }
+        try (final var in = image.getCOSObject().createRawInputStream()) {
+            final var estimated = jpegQuality(in.readNBytes(1 << 16));
+            return estimated > 0 && estimated <= Math.round(quality * 100) + 5;
+        }
+    }
+
+    // IJG standard luminance quantisation table (JPEG standard, annex K): quality 50.
+    private static final int LUMINANCE_SUM = java.util.stream.IntStream.of(
+            16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
+            14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+            49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99).sum();
+
+    /**
+     * IJG quality (1 to 100) a JPEG was encoded with, from the scale of its luminance table against the
+     * standard one; -1 when no table is found in {@code header}.
+     */
+    static int jpegQuality(final byte[] header) {
+        var i = 2; // after SOI
+        while (i + 4 <= header.length && (header[i] & 0xFF) == 0xFF) {
+            final var marker = header[i + 1] & 0xFF;
+            final var length = (header[i + 2] & 0xFF) << 8 | header[i + 3] & 0xFF;
+            if (marker == 0xDA) {
+                return -1; // image data: no luminance table before it
+            }
+            if (marker == 0xDB) {
+                for (var p = i + 4; p < i + 2 + length && p < header.length; ) {
+                    final var wide = (header[p] & 0xF0) != 0;
+                    final var size = wide ? 128 : 64;
+                    if (p + 1 + size > header.length) {
+                        return -1;
+                    }
+                    if ((header[p] & 0x0F) == 0) {
+                        long sum = 0;
+                        for (var k = 0; k < 64; k++) {
+                            sum += wide ? (header[p + 1 + 2 * k] & 0xFF) << 8 | header[p + 2 + 2 * k] & 0xFF : header[p + 1 + k] & 0xFF;
+                        }
+                        final var scale = sum * 100.0 / LUMINANCE_SUM;
+                        return (int) Math.max(1, Math.min(100, Math.round(scale <= 100 ? (200 - scale) / 2 : 5000 / scale)));
+                    }
+                    p += 1 + size;
+                }
+            }
+            i += 2 + length;
+        }
+        return -1;
     }
 
     /** Pixels the JPEG header declares, read without decoding the image. */

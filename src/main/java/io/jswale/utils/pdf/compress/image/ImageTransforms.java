@@ -60,9 +60,9 @@ final class ImageTransforms {
             return image;
         }
 
-        log.atDebug().log(() -> String.format("Downscaling image from %dx%d to %dx%d (effective DPI: %.0f → target: %d, %s)",
+        if (log.isDebugEnabled()) { log.debug(String.format("Downscaling image from %dx%d to %dx%d (effective DPI: %.0f → target: %d, %s)",
                 pixelWidth, pixelHeight, newWidth, newHeight, effectiveDpi, targetDpi,
-                fromCtm ? "CTM" : "page-estimate"));
+                fromCtm ? "CTM" : "page-estimate")); }
 
         final var imageType = image.getType() == BufferedImage.TYPE_BYTE_GRAY
                 ? BufferedImage.TYPE_BYTE_GRAY : BufferedImage.TYPE_INT_RGB;

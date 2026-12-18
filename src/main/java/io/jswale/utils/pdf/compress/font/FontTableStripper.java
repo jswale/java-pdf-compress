@@ -2,8 +2,11 @@ package io.jswale.utils.pdf.compress.font;
 
 import io.jswale.utils.pdf.compress.Limits;
 import io.jswale.utils.pdf.compress.content.PageContent;
+import org.apache.pdfbox.cos.COSArray;
+import org.apache.pdfbox.cos.COSBase;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSObject;
 import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.pdmodel.PDDocument;
 
@@ -28,37 +31,115 @@ public final class FontTableStripper {
 
     /** Rewrites each embedded TrueType of the document once, and returns the number of fonts rewritten. */
     public int strip(final PDDocument document) throws IOException {
-        final var done = Collections.newSetFromMap(new IdentityHashMap<COSStream, Boolean>());
+        final var fontFiles = new FontFiles();
+        for (final var page : document.getPages()) {
+            if (page.getResources() != null) {
+                fontFiles.collect(page.getResources().getCOSObject(), 0);
+            }
+            if (page.getCOSObject().getDictionaryObject(COSName.ANNOTS) instanceof final COSArray annotations) {
+                for (var i = 0; i < annotations.size(); i++) {
+                    if (annotations.getObject(i) instanceof final COSDictionary annotation) {
+                        fontFiles.collectAppearance(annotation.getDictionaryObject(COSName.AP), 0);
+                    }
+                }
+            }
+        }
+        if (document.getDocumentCatalog().getCOSObject().getDictionaryObject(COSName.ACRO_FORM) instanceof final COSDictionary form) {
+            fontFiles.collect(form.getCOSDictionary(COSName.DR), 0);
+        }
         var stripped = 0;
-        for (final var key : document.getDocument().getXrefTable().keySet()) {
-            final var object = document.getDocument().getObjectFromPool(key).getObject();
-            if (!(object instanceof final COSDictionary descriptor) || !COSName.FONT_DESC.equals(descriptor.getCOSName(COSName.TYPE))) {
-                continue;
+        for (final var fontFile : fontFiles.found) {
+            if (strip(fontFile)) {
+                stripped++;
             }
-            final var fontFile = descriptor.getCOSStream(COSName.FONT_FILE2);
-            if (fontFile == null || !done.add(fontFile)) {
-                continue;
-            }
-            final byte[] font;
-            try {
-                font = PageContent.decode(fontFile, Limits.MAX_FONT_BYTES);
-            } catch (final IOException e) {
-                continue; // too large or broken: left as is
-            }
-            final var smaller = dropTables(font, UNUSED_TABLES);
-            if (smaller == null) {
-                continue;
-            }
-            // The new data is plain FlateDecode: parameters of the old filters (a predictor) would corrupt it.
-            fontFile.removeItem(COSName.DECODE_PARMS);
-            try (final var out = fontFile.createOutputStream(COSName.FLATE_DECODE)) {
-                out.write(smaller);
-            }
-            fontFile.setInt(COSName.LENGTH1, smaller.length);
-            savedBytes += font.length - smaller.length;
-            stripped++;
         }
         return stripped;
+    }
+
+    private boolean strip(final COSStream fontFile) throws IOException {
+        final byte[] font;
+        try {
+            font = PageContent.decode(fontFile, Limits.MAX_FONT_BYTES);
+        } catch (final IOException e) {
+            return false; // too large or broken: left as is
+        }
+        final var smaller = dropTables(font, UNUSED_TABLES);
+        if (smaller == null) {
+            return false;
+        }
+        // The new data is plain FlateDecode: parameters of the old filters (a predictor) would corrupt it.
+        fontFile.removeItem(COSName.DECODE_PARMS);
+        try (final var out = fontFile.createOutputStream(COSName.FLATE_DECODE)) {
+            out.write(smaller);
+        }
+        fontFile.setInt(COSName.LENGTH1, smaller.length);
+        savedBytes += font.length - smaller.length;
+        return true;
+    }
+
+    /**
+     * The FontFile2 streams of the fonts the document draws with: found through the resources, not by
+     * loading every object of the file (a tagged PDF can hold 100,000 structure elements).
+     */
+    private static final class FontFiles {
+        final Set<COSStream> found = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Set<COSDictionary> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        void collect(final COSDictionary resources, final int depth) {
+            if (resources == null || depth > Limits.MAX_DEPTH || !visited.add(resources)) {
+                return;
+            }
+            final var fonts = resources.getCOSDictionary(COSName.FONT);
+            if (fonts != null) {
+                for (final var value : fonts.getValues()) {
+                    if (resolve(value) instanceof final COSDictionary font) {
+                        addFontFile(font);
+                        if (font.getDictionaryObject(COSName.DESCENDANT_FONTS) instanceof final COSArray descendants) {
+                            for (var i = 0; i < descendants.size(); i++) {
+                                if (descendants.getObject(i) instanceof final COSDictionary descendant) {
+                                    addFontFile(descendant);
+                                }
+                            }
+                        }
+                        collect(font.getCOSDictionary(COSName.RESOURCES), depth + 1); // Type3 glyphs
+                    }
+                }
+            }
+            // Forms, and tiling patterns: both have content, so resources of their own.
+            for (final var key : new COSName[]{COSName.XOBJECT, COSName.PATTERN}) {
+                final var dict = resources.getCOSDictionary(key);
+                if (dict != null) {
+                    for (final var value : dict.getValues()) {
+                        if (resolve(value) instanceof final COSStream stream) {
+                            collect(stream.getCOSDictionary(COSName.RESOURCES), depth + 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        /** An appearance dictionary: /N /R /D, each a form or a dictionary of forms by state. */
+        void collectAppearance(final COSBase appearance, final int depth) {
+            final var base = resolve(appearance);
+            if (base instanceof final COSStream form) {
+                collect(form.getCOSDictionary(COSName.RESOURCES), depth + 1);
+            } else if (base instanceof final COSDictionary dict && depth < 2) {
+                for (final var value : dict.getValues()) {
+                    collectAppearance(value, depth + 1);
+                }
+            }
+        }
+
+        private void addFontFile(final COSDictionary font) {
+            if (font.getDictionaryObject(COSName.FONT_DESC) instanceof final COSDictionary descriptor
+                    && descriptor.getDictionaryObject(COSName.FONT_FILE2) instanceof final COSStream fontFile) {
+                found.add(fontFile);
+            }
+        }
+
+        private static COSBase resolve(final COSBase value) {
+            return value instanceof final COSObject object ? object.getObject() : value;
+        }
     }
 
     public long getSavedBytes() {

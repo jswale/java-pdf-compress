@@ -223,13 +223,13 @@ public class UnusedResourceCleaner {
 
         for (final var name : toRemove) {
             subDict.removeItem(name);
-            log.atDebug().log(() -> "Removed unused " + category + ": " + name.getName());
+            if (log.isDebugEnabled()) { log.debug("Removed unused " + category + ": " + name.getName()); }
         }
 
         removedTotal += toRemove.size();
 
         if (!toRemove.isEmpty()) {
-            log.atDebug().log(() -> "Removed " + toRemove.size() + " unused " + category + " resources");
+            if (log.isDebugEnabled()) { log.debug("Removed " + toRemove.size() + " unused " + category + " resources"); }
         }
 
         return toRemove.size();

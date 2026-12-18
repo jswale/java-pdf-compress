@@ -13,23 +13,32 @@ Map<Object, Object> summary = new PdfCompressor(new File("in.pdf"))
 
 | Option | Default | Effect |
 |---|---|---|
-| `compressImages` | `true` | Recompresses images as JPEG (optimised Huffman tables), downscaled to `imageTargetDpi` |
+| `compressImages` | `true` | Recompresses images as JPEG (optimised Huffman tables), downscaled to `imageTargetDpi`. A JPEG already at `imageCompressionQuality` or below, that needs no downscaling or greyscale, is kept as is: encoding it again would only lose quality |
 | `imageCompressionQuality` | `0.3` | JPEG quality, `0.0` to `1.0` |
 | `imageTargetDpi` | `150` | Images rendered above this resolution are downscaled |
-| `imageToGreyscale` | `true` | Converts images to greyscale |
+| `imageToGreyscale` | `false` | Converts images to greyscale |
 | `imageToBilevel` | `false` | Scanned documents: black and white CCITT G4 images (threshold computed per image). Grey areas and photos are lost |
-| `compressFonts` | `true` | Replaces simple TrueType/Type1 fonts with the standard 14 fonts (keeping the glyph widths, so the layout does not move), strips the `name` table from the others. PDF/A files keep their embedded fonts |
+| `compressFonts` | `true` | Replaces Arial, Times New Roman and Courier New (simple TrueType/Type1 fonts) with Helvetica, Times and Courier, which have the same glyph widths, strips the `name` table from the others. PDF/A files keep their embedded fonts |
 | `removeAnnotations` | `false` | Removes annotations and the AcroForm |
 | `removeMetadata` | `true` | Clears the document information; XMP is kept when the file declares output intents (PDF/A) |
+| `reprotectEncrypted` | `false` | Compresses PDFs encrypted without an open password (permissions only), keeping their permissions under a new random owner password, the original one being unknown |
 | `threshold` | none | Fails when the output is larger |
 | `silent` | `false` | Keeps the source instead of failing when the output is not smaller (copied to `destination` when there is one) |
 
 `compress()` returns a summary (sizes, duration, counts) and throws `PdfCompressionException`
-when compression fails or its result is rejected. Encrypted and signed PDFs are refused:
-saving would remove the protection, and rewriting the file would invalidate the signature.
+when compression fails or its result is rejected. Signed PDFs are refused: rewriting the file
+would invalidate the signature. Encrypted PDFs are refused too, unless they open without a
+password and `reprotectEncrypted` is set.
 
 The output is written to a temporary file next to the target, then moved over it atomically:
 the source is never half written, and a replaced file keeps its permissions.
+
+## Logging
+
+The library logs through `slf4j-api` only, with the API of SLF4J 1.7 (a test checks it): it runs
+in applications on SLF4J 1.7 or 2.x, whichever version Maven keeps. The application provides the
+backend (Logback, Log4j 2...). PDFBox logs through `commons-logging`: add `jcl-over-slf4j` to route
+its messages to the same place (Spring Boot already does).
 
 ## Hostile input
 
@@ -48,7 +57,8 @@ Identical streams and pages are shared only when their SHA-256 digests match.
 
 ## Pipeline
 
-1. Font substitution with the standard 14 fonts, for fonts using a standard encoding only.
+1. Font substitution with the standard 14 fonts, for Arial, Times New Roman and Courier New using a
+   standard encoding only: other fonts (Calibri, Verdana...) are narrower or wider, their text would overlap.
 2. Font table stripping: the `name` table of embedded TrueType fonts (unused by PDF readers).
 3. Stream deduplication: identical images, forms and font files are shared.
 4. Unused resource cleanup, per resources dictionary shared by several pages, including what the

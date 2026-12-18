@@ -16,8 +16,12 @@ import org.apache.pdfbox.cos.COSBase;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdfwriter.compress.CompressParameters;
+import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentInformation;
+import org.apache.pdfbox.pdmodel.encryption.AccessPermission;
+import org.apache.pdfbox.pdmodel.encryption.StandardProtectionPolicy;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -26,9 +30,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFileAttributeView;
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -52,10 +58,11 @@ public class PdfCompressor {
     public static final int DEFAULT_IMAGE_TARGET_DPI = 150;
     public static final boolean DEFAULT_SILENT_MODE = false;
     public static final boolean DEFAULT_COMPRESS_IMAGE = true;
-    public static final boolean DEFAULT_GREYSCALE_MODE = true;
+    public static final boolean DEFAULT_GREYSCALE_MODE = false;
     public static final boolean DEFAULT_BILEVEL_MODE = false;
     public static final boolean DEFAULT_COMPRESS_FONTS = true;
     public static final boolean DEFAULT_REMOVE_ANNOTATIONS = false;
+    public static final boolean DEFAULT_REPROTECT_ENCRYPTED = false;
 
     private final File source;
 
@@ -71,6 +78,7 @@ public class PdfCompressor {
     private boolean compressFonts = DEFAULT_COMPRESS_FONTS;
     private boolean removeAnnotations = DEFAULT_REMOVE_ANNOTATIONS;
     private boolean removeMetadata = true;
+    private boolean reprotectEncrypted = DEFAULT_REPROTECT_ENCRYPTED;
 
     private record PipelineStats(int pageCount, int substitutedFonts, int deduplicatedStreams, int imageCount,
                                  long imageSizeOriginal, long imageSizeCompressed) {
@@ -135,9 +143,19 @@ public class PdfCompressor {
         return this;
     }
 
+    /**
+     * Compresses PDFs encrypted without an open password (they only restrict printing, copying...):
+     * the output keeps their permissions, under a new random owner password, since the original
+     * one is unknown. PDFs that need a password to open are refused whatever this option says.
+     */
+    public PdfCompressor reprotectEncrypted(final boolean reprotectEncrypted) {
+        this.reprotectEncrypted = reprotectEncrypted;
+        return this;
+    }
+
     public Map<Object, Object> compress() throws PdfCompressionException {
         final var startInstant = Instant.now();
-        log.atDebug().log(() -> "Compressing PDF: " + source.getAbsolutePath());
+        if (log.isDebugEnabled()) { log.debug("Compressing PDF: " + source.getAbsolutePath()); }
 
         File output = null;
         try {
@@ -169,9 +187,8 @@ public class PdfCompressor {
         try (final var raFile = new RandomAccessReadMemoryMappedFile(input);
              final var sourceDoc = Loader.loadPDF(raFile)) {
             // Saving would drop the encryption, and rewriting the file breaks every signature.
-            if (sourceDoc.isEncrypted()) {
-                throw new PdfCompressionException("Encrypted PDF: compressing it would remove its protection");
-            }
+            // Loaded without a password: an encrypted document here has no open password.
+            final var protection = sourceDoc.isEncrypted() ? reprotection(sourceDoc) : null;
             if (!sourceDoc.getSignatureDictionaries().isEmpty()) {
                 throw new PdfCompressionException("Signed PDF: compressing it would invalidate its signature");
             }
@@ -202,7 +219,7 @@ public class PdfCompressor {
                 for (final var page : sourceDoc.getPages()) {
                     page.setAnnotations(List.of());
                 }
-                log.atDebug().log(() -> "Annotations removed");
+                log.debug("Annotations removed");
             }
 
             // Step 3: Pre-deduplication — redirect pages to shared COSStream objects.
@@ -260,8 +277,8 @@ public class PdfCompressor {
                 }
             }
             cleaner.removeUnused();
-            log.atDebug().log(() -> "Unused resource cleanup: " + cleaner.getRemovedTotal() + " resources removed");
-            log.atDebug().log(() -> "Content merge: " + pageCount + " pages, " + contentMerger.getUniqueStreams() + " unique content streams");
+            if (log.isDebugEnabled()) { log.debug("Unused resource cleanup: " + cleaner.getRemovedTotal() + " resources removed"); }
+            if (log.isDebugEnabled()) { log.debug("Content merge: " + pageCount + " pages, " + contentMerger.getUniqueStreams() + " unique content streams"); }
 
             var imageCount = 0;
             var imageSizeOriginal = 0L;
@@ -302,12 +319,31 @@ public class PdfCompressor {
                 }
             }
 
-            try (final var os = new FileOutputStream(output)) {
+            if (protection != null) {
+                sourceDoc.protect(protection);
+            }
+
+            // Buffered: PDFBox writes much of the file a byte at a time, one system call each.
+            try (final var os = new BufferedOutputStream(new FileOutputStream(output), 1 << 16)) {
                 sourceDoc.save(os, CompressParameters.DEFAULT_COMPRESSION);
             }
 
             return new PipelineStats(pageCount, substitutedFonts, deduplicatedStreams, imageCount, imageSizeOriginal, imageSizeCompressed);
         }
+    }
+
+    private StandardProtectionPolicy reprotection(final PDDocument document) throws PdfCompressionException {
+        if (!reprotectEncrypted) {
+            throw new PdfCompressionException("Encrypted PDF: compressing it would remove its protection (see reprotectEncrypted)");
+        }
+        final var password = new byte[24];
+        new SecureRandom().nextBytes(password);
+        // The permissions granted without the owner password: those the file restricts.
+        final var permissions = new AccessPermission(document.getCurrentAccessPermission().getPermissionBytes());
+        final var policy = new StandardProtectionPolicy(HexFormat.of().formatHex(password), "", permissions);
+        // RC4 40 bits is broken: at least AES 128.
+        policy.setEncryptionKeyLength(Math.max(128, document.getEncryption().getLength()));
+        return policy;
     }
 
     /**
@@ -339,7 +375,7 @@ public class PdfCompressor {
         }
 
         if (!compressed) {
-            log.atDebug().log(() -> " -> Compression has generated a larger file. Original file kept.");
+            log.debug("Compression has generated a larger file. Original file kept.");
             if (!silent) {
                 throw new PdfCompressionException("Compression has generated a larger file.");
             }

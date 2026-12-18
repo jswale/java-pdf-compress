@@ -62,4 +62,32 @@ class ContentStreamOptimizerTest {
     void notShrunkUntouched() {
         assertThat(optimize("q\nQ\n")).isEqualTo("q\nQ\n");
     }
+
+    @Test
+    @DisplayName("Text state whose error adds up glyph after glyph, or line after line, is kept exact")
+    void cumulativeTextStateKeptExact() {
+        final var content = "BT .13699 Tc 1.23456 Tw 9.87654 TL 0 -12.34567 Td 1.5 -2.25 TD /F1 11.98765 Tf 12 0 0 39.6 79.6153 32.8628 Tm (a) Tj ET\n"
+                .getBytes(StandardCharsets.US_ASCII);
+        final var optimized = new String(ContentStreamOptimizer.optimize(content), StandardCharsets.US_ASCII);
+        for (final var exact : java.util.List.of(".13699 Tc", "1.23456 Tw", "9.87654 TL", "1.5 -2.25 TD", "11.98765 Tf")) {
+            assertThat(optimized).contains(exact);
+        }
+    }
+
+    @Test
+    @DisplayName("Rounding of successive Td moves does not add up: the 100th line stays within the error bound")
+    void tdRoundingDoesNotDrift() {
+        final var content = ("BT /F1 1 Tf " + "0 -12.34567 Td (a) Tj ".repeat(100) + "ET\n").getBytes(StandardCharsets.US_ASCII);
+        final var optimized = new String(ContentStreamOptimizer.optimize(content), StandardCharsets.US_ASCII);
+        var y = java.math.BigDecimal.ZERO;
+        final var matcher = java.util.regex.Pattern.compile("0 (-?[\\d.]+) Td").matcher(optimized);
+        var moves = 0;
+        while (matcher.find()) {
+            y = y.add(new java.math.BigDecimal(matcher.group(1).replace("-.", "-0.")));
+            moves++;
+        }
+        assertThat(moves).isEqualTo(100);
+        assertThat(optimized).as("rounded").doesNotContain("12.34567");
+        assertThat(y.subtract(new java.math.BigDecimal("-1234.567")).abs()).isLessThanOrEqualTo(new java.math.BigDecimal("0.005"));
+    }
 }

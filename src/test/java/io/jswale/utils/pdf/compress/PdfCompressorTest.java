@@ -466,6 +466,49 @@ class PdfCompressorTest {
     }
 
     @Test
+    @DisplayName("With reprotectEncrypted, a PDF encrypted without open password is compressed and keeps its permissions")
+    void encryptedReprotected() throws Exception {
+        final var source = compressibleDocument(doc -> {
+            final var permissions = new AccessPermission();
+            permissions.setCanPrint(false);
+            try {
+                doc.protect(new StandardProtectionPolicy("owner-secret", "", permissions));
+            } catch (final java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        final var output = tempOutputPdf();
+
+        final var summary = new PdfCompressor(source).destination(output).reprotectEncrypted(true).compress();
+
+        assertThat(summary.get("compression.success")).isEqualTo(true);
+        try (final var doc = Loader.loadPDF(output)) {
+            assertThat(doc.isEncrypted()).isTrue();
+            assertThat(doc.getEncryption().getLength()).isGreaterThanOrEqualTo(128);
+            assertThat(doc.getCurrentAccessPermission().canPrint()).isFalse();
+            assertThat(doc.getCurrentAccessPermission().canExtractContent()).isTrue();
+        }
+        assertThatThrownBy(() -> Loader.loadPDF(output, "owner-secret").close())
+                .as("the original owner password is not kept: it is unknown")
+                .isInstanceOf(org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException.class);
+    }
+
+    @Test
+    @DisplayName("A PDF that needs a password to open is refused, even with reprotectEncrypted")
+    void openPasswordRefused() throws Exception {
+        final var source = compressibleDocument(doc -> {
+            try {
+                doc.protect(new StandardProtectionPolicy("owner-secret", "user-secret", new AccessPermission()));
+            } catch (final java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+
+        assertThatThrownBy(() -> new PdfCompressor(source).destination(tempOutputPdf()).reprotectEncrypted(true).compress())
+                .isInstanceOf(PdfCompressionException.class);
+    }
+
+    @Test
     @DisplayName("A signed PDF is refused: rewriting it would invalidate the signature")
     void signedRefused() throws Exception {
         final var source = compressibleDocument(doc -> {
@@ -513,7 +556,7 @@ class PdfCompressorTest {
         final var output = tempOutputPdf();
         java.nio.file.Files.writeString(output.toPath(), "content of another document");
 
-        final var summary = new PdfCompressor(once).destination(output).silent(true).compress();
+        final var summary = new PdfCompressor(once).destination(output).silent(true).compressImages(false).compress();
 
         assertThat(summary.get("compression.success")).isEqualTo(false);
         assertThat(output).hasSameBinaryContentAs(once);

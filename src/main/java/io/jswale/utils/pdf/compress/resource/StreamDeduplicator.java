@@ -161,7 +161,7 @@ public class StreamDeduplicator {
                 xobjectDict.setItem(name, cached);
                 deduplicatedStreams++;
                 savedBytes += streamSize;
-                log.atTrace().log(() -> "Deduplicated XObject '" + name.getName() + "' (" + streamSize + " bytes)");
+                if (log.isTraceEnabled()) { log.trace("Deduplicated XObject '" + name.getName() + "' (" + streamSize + " bytes)"); }
             }
         } else {
             streamCache.put(hash, stream);

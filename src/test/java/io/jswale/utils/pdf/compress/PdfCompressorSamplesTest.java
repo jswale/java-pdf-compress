@@ -18,8 +18,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 @DisplayName("PdfCompressor on sample PDFs")
 class PdfCompressorSamplesTest {
 
-    // Output size reached for sample1..sample5 (a 5% margin is allowed for PDFBox upgrades)
-    private static final long[] MAX_OUTPUT_SIZE = {4_116_939, 131_944, 92_479, 5_963, 124_418};
+    // Output size reached for sample1..sample5 (a 5% margin is allowed for PDFBox upgrades).
+    // sample4 keeps its Georgia fonts: Times, narrower, would space its text differently.
+    private static final long[] MAX_OUTPUT_SIZE = {4_116_939, 131_944, 92_479, 25_501, 124_418};
 
     @Test
     @DisplayName("Output keeps every page, its size and its text, and stays compressed")

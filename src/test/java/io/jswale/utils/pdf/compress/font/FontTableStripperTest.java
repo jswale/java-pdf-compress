@@ -93,6 +93,14 @@ class FontTableStripperTest {
             final var page = new PDPage();
             doc.addPage(page);
             page.getCOSObject().setItem(COSName.getPDFName("Descriptor"), descriptor);
+            final var font = new COSDictionary();
+            font.setItem(COSName.TYPE, COSName.FONT);
+            font.setItem(COSName.SUBTYPE, COSName.TRUE_TYPE);
+            font.setItem(COSName.FONT_DESC, descriptor);
+            final var fonts = new COSDictionary();
+            fonts.setItem(COSName.getPDFName("F1"), font);
+            page.setResources(new org.apache.pdfbox.pdmodel.PDResources());
+            page.getResources().getCOSObject().setItem(COSName.FONT, fonts);
             doc.save(bytes);
         }
         try (final var reloaded = org.apache.pdfbox.Loader.loadPDF(bytes.toByteArray())) {
@@ -124,10 +132,43 @@ class FontTableStripperTest {
             final var page = new PDPage();
             doc.addPage(page);
             page.getCOSObject().setItem(COSName.getPDFName("Descriptor"), descriptor);
+            final var font = new COSDictionary();
+            font.setItem(COSName.TYPE, COSName.FONT);
+            font.setItem(COSName.SUBTYPE, COSName.TRUE_TYPE);
+            font.setItem(COSName.FONT_DESC, descriptor);
+            final var fonts = new COSDictionary();
+            fonts.setItem(COSName.getPDFName("F1"), font);
+            page.setResources(new org.apache.pdfbox.pdmodel.PDResources());
+            page.getResources().getCOSObject().setItem(COSName.FONT, fonts);
             doc.save(bytes);
         }
         try (final var reloaded = org.apache.pdfbox.Loader.loadPDF(bytes.toByteArray())) {
             assertThat(new FontTableStripper().strip(reloaded)).isZero();
+        }
+    }
+
+    @Test
+    @DisplayName("A font used only by an annotation appearance, through a form, is found and stripped")
+    void fontInAnnotationAppearance() throws Exception {
+        final var bytes = new java.io.ByteArrayOutputStream();
+        try (final var doc = new PDDocument(); final var in = PDDocument.class.getResourceAsStream(FONT)) {
+            final var page = new PDPage();
+            doc.addPage(page);
+            final var inner = new org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject(doc);
+            inner.setResources(new org.apache.pdfbox.pdmodel.PDResources());
+            inner.getResources().add(PDType0Font.load(doc, in, false));
+            final var appearance = new org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject(doc);
+            appearance.setResources(new org.apache.pdfbox.pdmodel.PDResources());
+            appearance.getResources().add(inner);
+            final var annotation = new org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationText();
+            final var ap = new org.apache.pdfbox.pdmodel.interactive.annotation.PDAppearanceDictionary();
+            ap.setNormalAppearance(new org.apache.pdfbox.pdmodel.interactive.annotation.PDAppearanceStream(appearance.getCOSObject()));
+            annotation.setAppearance(ap);
+            page.setAnnotations(java.util.List.of(annotation));
+            doc.save(bytes);
+        }
+        try (final var reloaded = org.apache.pdfbox.Loader.loadPDF(bytes.toByteArray())) {
+            assertThat(new FontTableStripper().strip(reloaded)).isEqualTo(1);
         }
     }
 }
